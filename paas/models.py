@@ -145,7 +145,7 @@ class RemoteHost(models.Model):
     """Liste der Debian‑Hosts, auf denen Container laufen können."""
     hostname        = models.CharField(max_length=128, unique=True)
     ip_address      = models.GenericIPAddressField()
-    ssh_user        = models.CharField(max_length=32, default='root')
+    ssh_user        = models.CharField(max_length=32, default='deploy')
 
     # SSH-Authentifizierung
     ssh_auth_method = models.CharField(

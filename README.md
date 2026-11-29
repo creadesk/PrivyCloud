@@ -11,6 +11,7 @@
 - [Voraussetzungen](#voraussetzungen)
   - [Redis](#1-redis-)
   - [OpenBAO(optional)](#2-openbao-optional)
+  - [PostgreSQL-DB(optional)](#3-postgresql-db-optional)
 - [Einrichtung](#einrichtung)
 - [Tests](#tests)
 - [Zielhosts vorbereiten](#zielhosts-vorbereiten)
@@ -55,7 +56,7 @@
         sudo apt install redis-tools
         redis-cli -h <dein_redis_host_ip> -p 6379
         ```
-- (Alternativ)REDIS Server + REDIS-Insight(mit Weboberfläche)
+- (Alternativ)REDIS Server + REDIS Insight(mit Weboberfläche)
     ```bash
     docker run -d --name redis-stack --restart unless-stopped -p 6379:6379 -p 8001:8001 redis/redis-stack:latest
     ```
@@ -86,37 +87,87 @@
     ```
 
 ### 2. OpenBAO (optional)
-Mit HTTPS abgesicherte OpenBAO Instanz läuft, ist entsiegelt und erreichbar.
+Mit HTTPS abgesicherte OpenBAO-Instanz läuft, ist entsiegelt und erreichbar.
 
 SSH Keys können dort pro RemoteHost verwahrt werden und müssen dann nicht auf dem PrivyCloud-Rechner liegen.
 Im PrivyCloud Admin-Bereich --> unter "Target-Hosts" kann pro Host über das Feld "Ssh Auth Method" auf "OpenBAO" umgestellt werden.
+
+Wenn PostgreSQL-DB verwendet wird, können die DB-Verbindungsdaten in OpenBAO verwaltet werden.
+Dies hat den Vorteil, dass diese dann nicht im Docker Run bzw. in .env stehen müssen.
+
+Der Django SECRET_KEY sowie die REDIS-Verbindungsdaten können nun ebenfalls aus OpenBAO kommen und müssen dann nicht mehr im Docker Run bzw. in der .env stehen. 
 
 OpenBAO muss wie folgt vorbereitet sein:
 - KV-v2 Secret Engine unter `secret/`.
 - AppRole-Authentifizierung aktiviert.
 - AppRole `privycloud` angelegt.
-- Dedizierte Policy `privycloud-ssh-read` erstellt.
+- Dedizierte Policy `privycloud` erstellt.
 
 Die Policy erlaubt ausschließlich Lesezugriffe auf:
 
 ```
-secret/data/privycloud/ssh/*
+path "secret/data/privycloud/ssh/*" { capabilities = ["read"] }
+path "secret/data/privycloud/database/*" { capabilities = ["read"] }
+path "secret/data/privycloud/application/django" { capabilities = ["read"] }
+path "secret/data/privycloud/application/redis" { capabilities = ["read"] }
 ```
 
-Die SSH-Schlüssel werden unter eindeutigen Pfaden gespeichert, beispielsweise:
+Die SSH-Schlüssel werden unter eindeutigen Pfaden gespeichert:
 
 ```
 secret/privycloud/ssh/server01
 ```
 
-Ein Secret enthält folgende Felder:
+Das SSH-Secret enthält folgende Felder:
 
-| Feld          | Bedeutung          |
-| ------------- |--------------------|
-| `private_key` | SSH-Private-Key    |
-| `username`    | SSH-Benutzername   |
-| `hostname`    | Zielhost(nur Doku) |
-| `port`        | SSH-Port           |
+| Feld          | Bedeutung                     |
+| ------------- |-------------------------------|
+| `private_key` | SSH-Private-Key               |
+| `username`    | SSH-Benutzername(z.B. deploy) |
+| `hostname`    | Zielhost(nur Doku)            |
+| `port`        | SSH-Port                      |
+
+Die DB-Verbindungsdaten(PostgreSQL) werden unter diesem Pfaden gespeichert:
+
+```
+secret/privycloud/database/postgres
+```
+
+Das DB-Secret enthält folgende Felder:
+
+| Feld          | Bedeutung                    |
+|---------------|------------------------------|
+| `DB_HOST`     | IP DB-Server                 |
+| `DB_NAME`     | DB-Name (z.B. privycloud_db) |
+| `DB_PASSWORD` | Passwort                     |
+| `DB_PORT`     | Port                         |
+| `DB_USER`     | User                         |
+
+Der Django SECRET_KEY wird unter diesem Pfaden gespeichert:
+
+```
+secret/privycloud/application/django
+```
+
+Das Django-Secret enthält folgende Felder:
+
+| Feld         | Bedeutung         |
+|--------------|-------------------|
+| `SECRET_KEY` | django secret key |
+
+Die REDIS Verbindungsdaten werden unter diesem Pfaden gespeichert:
+
+```
+secret/privycloud/application/redis
+```
+
+Das Redis-Secret enthält folgende Felder:
+
+| Feld         | Bedeutung           |
+|--------------|---------------------|
+| `REDIS_SERVER_DB` | redis db (z.B. 0)   |
+| `REDIS_SERVER_IP`     | redis ip  |
+| `REDIS_SERVER_PORT`     | redis port (z.B. 6379)         |
 
 #### Zugangsdaten und Sicherheit
   
@@ -160,6 +211,19 @@ Ein Secret enthält folgende Felder:
 
   > Eine Schritt-für-Schritt Anleitung zum Thema OpenBAO und HTTPS ohne DNS in privaten Netzen findest du hier: //Link folgt//  
 
+
+### 3. PostgreSQL-DB (optional)
+  > CREATE USER privycloud WITH PASSWORD 'EIN_SICHERES_PASSWORT';
+  
+  > CREATE DATABASE privycloud_db OWNER privycloud;
+
+  > GRANT ALL PRIVILEGES ON DATABASE privycloud_db TO privycloud;
+
+  > GRANT CONNECT ON DATABASE privycloud_db TO privycloud;
+
+  > GRANT USAGE, CREATE ON SCHEMA public TO privycloud; 
+
+
 ## Einrichtung
 
 ### 1. Klone das Repository
@@ -200,6 +264,7 @@ nano .env
 ```
 
 ```dotenv
+# Django SECRET_KEY optional über OpenBAO, alternativ als env
 SECRET_KEY='<lange_zufällige_zeichenkette>'
 # Nur in Testsystemen auf True setzen
 DEBUG=False
@@ -213,23 +278,28 @@ ADMIN_IP_LIMITER_ENABLED=True
 PRIVATE_IP_RANGES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8
 # > **Hinweis**: Wenn `PRIVATE_IP_RANGES` leer oder nicht gesetzt ist, wird die Middleware auf die RFC‑1918‑Standardwerte zurückfallen.
 
-#DB_ENGINE=django.db.backends.postgresql
-DB_ENGINE=django.db.backends.sqlite3
-DB_NAME=db/db.sqlite3
-DB_USER=
-DB_PASSWORD=
-DB_HOST=
-DB_PORT=
+# Datenbank - sqlite
+#DB_ENGINE=django.db.backends.sqlite3
+#DB_NAME=db/db.sqlite3
+# Datenbank - postgres
+DB_ENGINE=django.db.backends.postgresql
+# postgres Verbindungsdaten optional über OpenBAO, alternativ als env
+#DB_HOST=
+#DB_PORT=
+#DB_NAME=
+#DB_USER=
+#DB_PASSWORD=
 
-REDIS_SERVER_IP=<ip_redis_server>
-REDIS_SERVER_PORT=<port_redis_server>
-# Falls Redis neu aufgesetzt den Wert '0' setzen
-REDIS_SERVER_DB=<db_nummer>
+# Redis
+# redis-Verbindungsdaten optional über OpenBAO, alternativ als env
+#REDIS_SERVER_IP=
+#REDIS_SERVER_PORT=
+#REDIS_SERVER_DB=
 
 CAPTCHA_TEST_MODE=False
 
 # OpenBAO
-OPENBAO_ENABLED=True
+OPENBAO_ENABLED=False
 OPENBAO_ROLE_ID=<openbao_role_id>
 OPENBAO_URL=https://<openbao_host>:<openbao_port>
 OPENBAO_KV_MOUNT=<openbao_mount>
@@ -360,7 +430,7 @@ sudo ufw enable
 ssh -i ~/.ssh/deploy_key deploy@<ZIEL_IP>
 ```
 
-#### Sicherstelen, dass `deploy` nur `sudo docker …` ausführen kann, keine anderen Root‑Kommandos
+#### Sicherstellen, dass `deploy` nur `sudo docker …` ausführen kann, keine anderen Root‑Kommandos
 ```bash
 sudo nano /etc/sudoers.d/99_deploy_docker
 deploy ALL=(root) NOPASSWD: /usr/bin/docker
@@ -663,6 +733,9 @@ mkdir -p ./zdockerdata/logs
 mkdir -p ./zdockerdata/db
 ```
 ### Container starten
+Im folgenden beispielhafte Betriebsvarianten. 
+#### Modus: sqlite-DB + ohne OpenBAO
+Keine besonderen Voraussetzungen notwendig.
 ```bash
 docker run -d \
   --name "privycloud" \
@@ -673,8 +746,6 @@ docker run -d \
   -v "$(pwd)/zdockerdata/logs:/app/logs" \
   -v "$(pwd)/zdockerdata/db:/app/db" \
   -v ~/.ssh:/home/$(id -un)/.ssh:ro \
-  -v /etc/privycloud/openbao_secret_id:/etc/privycloud/openbao_secret_id:ro \
-  -v /etc/privycloud/pki/openbao-ca-chain.pem:/etc/privycloud/pki/openbao-ca-chain.pem:ro \
   -e HOST_UID=$(id -u) \
   -e HOST_GID=$(id -g) \
   -e HOST_UNAME=$(id -un) \
@@ -682,8 +753,8 @@ docker run -d \
   -e DJANGO_SUPERUSER_USERNAME=<geheim> \
   -e DJANGO_SUPERUSER_PASSWORD=<geheim> \
   -e SECRET_KEY=django-insecure-<geheime_lange_zeichenkette> \
-  -e STRING_TO_ADMIN_PAGE=<geheime_lange_zeichenkette> \
-  -e DEBUG=true \
+  -e STRING_TO_ADMIN_PAGE=<individuelle_zeichenkette> \
+  -e DEBUG=false \
   -e ALLOWED_HOSTS=127.0.0.1,localhost \
   -e ADMIN_IP_LIMITER_ENABLED=True \
   -e PRIVATE_IP_RANGES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8 \
@@ -694,6 +765,76 @@ docker run -d \
   -e REDIS_SERVER_DB=<db_redis_server> \
   -e USER_RATELIMIT_PER_HOUR=200 \
   -e IP_RATELIMIT_PER_MINUTE=10 \
+  <docker_image_name>
+```
+#### Modus: Postgres-DB + ohne OpenBAO
+Voraussetzungen: 
+- PostgreSQL-DB, siehe  [PostgreSQL-DB(optional)](#3-postgresql-db-optional)
+```bash
+docker run -d \
+  --name "privycloud" \
+  --restart unless-stopped \
+  -p 8000:8000 \
+  -p 5555:5555 \
+  -v "$(pwd)/zdockerdata/media:/app/media" \
+  -v "$(pwd)/zdockerdata/logs:/app/logs" \
+  -v "$(pwd)/zdockerdata/db:/app/db" \
+  -v ~/.ssh:/home/$(id -un)/.ssh:ro \
+  -e HOST_UID=$(id -u) \
+  -e HOST_GID=$(id -g) \
+  -e HOST_UNAME=$(id -un) \
+  -e HOST_GNAME=$(id -gn) \
+  -e DJANGO_SUPERUSER_USERNAME=<geheim> \
+  -e DJANGO_SUPERUSER_PASSWORD=<geheim> \
+  -e SECRET_KEY=django-insecure-<geheime_lange_zeichenkette> \
+  -e STRING_TO_ADMIN_PAGE=<individuelle_zeichenkette> \
+  -e DEBUG=false \
+  -e ALLOWED_HOSTS=127.0.0.1,localhost \
+  -e ADMIN_IP_LIMITER_ENABLED=True \
+  -e PRIVATE_IP_RANGES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8 \
+  -e DB_ENGINE=django.db.backends.postgresql \
+  -e DB_NAME=<postgres_db_name> \
+  -e DB_HOST=<postgres_db_host> \
+  -e DB_PORT=<postgres_db_port> \
+  -e DB_USER=<postgres_db_user> \
+  -e DB_PASSWORD=<postgres_db_password> \
+  -e REDIS_SERVER_IP=<ip_redis_server> \
+  -e REDIS_SERVER_PORT=<port_redis_server> \
+  -e REDIS_SERVER_DB=<db_redis_server> \
+  -e USER_RATELIMIT_PER_HOUR=200 \
+  -e IP_RATELIMIT_PER_MINUTE=10 \
+  <docker_image_name>
+```
+
+#### Modus: Postgres-DB + mit OpenBAO
+Voraussetzungen: 
+- [PostgreSQL-DB](#3-postgresql-db-optional)
+- [OpenBAO](#2-openbao-optional)
+```bash
+docker run -d \
+  --name "privycloud" \
+  --restart unless-stopped \
+  -p 8000:8000 \
+  -p 5555:5555 \
+  -v "$(pwd)/zdockerdata/media:/app/media" \
+  -v "$(pwd)/zdockerdata/logs:/app/logs" \
+  -v "$(pwd)/zdockerdata/db:/app/db" \
+  -v /etc/privycloud/openbao_secret_id:/etc/privycloud/openbao_secret_id:ro \
+  -v /etc/privycloud/pki/openbao-ca-chain.pem:/etc/privycloud/pki/openbao-ca-chain.pem:ro \
+  -e HOST_UID=$(id -u) \
+  -e HOST_GID=$(id -g) \
+  -e HOST_UNAME=$(id -un) \
+  -e HOST_GNAME=$(id -gn) \
+  -e DJANGO_SUPERUSER_USERNAME=<geheim> \
+  -e DJANGO_SUPERUSER_PASSWORD=<geheim> \
+  -e STRING_TO_ADMIN_PAGE=<individuelle_zeichenkette> \
+  -e DEBUG=false \
+  -e ALLOWED_HOSTS=127.0.0.1,localhost \
+  -e ADMIN_IP_LIMITER_ENABLED=True \
+  -e PRIVATE_IP_RANGES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8 \
+  -e DB_ENGINE=django.db.backends.postgresql \
+  -e USER_RATELIMIT_PER_HOUR=200 \
+  -e IP_RATELIMIT_PER_MINUTE=10 \
   -e OPENBAO_ENABLED=True \
   -e OPENBAO_URL=https://<openbao_host>:<openbao_port> \
   -e OPENBAO_ROLE_ID=<openbao_role_id> \
@@ -702,7 +843,6 @@ docker run -d \
   -e OPENBAO_CA_CERT=/etc/privycloud/pki/<openbao_ssl_ca_and_sub_ca_bundle>.pem \
   <docker_image_name>
 ```
-
 
 ## Lizenz
 

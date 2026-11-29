@@ -454,21 +454,70 @@ class OpenBaoClientTests(unittest.TestCase):
             mock_get.call_args.args[0],
         )
 
-    def test_read_secret_rejects_path_outside_allowed_directory(self):
-        invalid_paths = [
+    @patch.object(OpenBaoClient, "_ensure_token")
+    def test_read_secret_rejects_path_outside_allowed_directories(
+        self, mock_ensure_token
+    ):
+        """Secrets außerhalb aller freigegebenen Verzeichnisse werden abgelehnt."""
+
+        invalid_paths = (
             "other/ssh/server01",
-            "privycloud/database/password",
             "privycloud/ssh",
             "privycloud/sshx/server01",
-        ]
+            "privycloud/other/password",
+            "privycloud/secrets/password",
+        )
 
         for path in invalid_paths:
             with self.subTest(path=path):
                 with self.assertRaisesRegex(
                     OpenBaoError,
-                    "muss unter privycloud/ssh/",
+                    "liegt außerhalb der erlaubten Bereiche",
                 ):
                     self.client.read_secret(path)
+
+        # Ungültige Pfade dürfen keine Authentifizierung auslösen.
+        mock_ensure_token.assert_not_called()
+
+    @patch.object(OpenBaoClient, "_ensure_token")
+    def test_read_secret_accepts_all_allowed_directories(
+            self, mock_ensure_token
+    ):
+        """Alle drei freigegebenen Secret-Verzeichnisse sind lesbar."""
+
+        allowed_paths = (
+            "privycloud/ssh/server01",
+            "privycloud/database/password",
+            "privycloud/application/django",
+        )
+
+        for path in allowed_paths:
+            with self.subTest(path=path):
+                response = Mock()
+                response.json.return_value = {
+                    "data": {
+                        "data": {
+                            "username": "test",
+                        }
+                    }
+                }
+
+                with patch.object(
+                        self.client.session,
+                        "get",
+                        return_value=response,
+                ) as mock_get:
+                    result = self.client.read_secret(path)
+
+                    self.assertEqual(
+                        result,
+                        {"username": "test"},
+                    )
+
+                    mock_get.assert_called_once()
+                    mock_ensure_token.assert_called_once()
+
+                mock_ensure_token.reset_mock()
 
     def test_read_secret_rejects_path_traversal(self):
         invalid_paths = [

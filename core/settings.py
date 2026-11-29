@@ -17,10 +17,54 @@ if dotenv_path.exists():
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv('SECRET_KEY')
-if not SECRET_KEY:
-  raise RuntimeError('SECRET_KEY is not set in environment!')
+
+def load_django_secret_key():
+    # 1. Klassische Bereitstellung über Environment bevorzugen
+    secret_key = os.getenv("SECRET_KEY")
+
+    if secret_key:
+        return secret_key
+
+    # 2. OpenBAO nur verwenden, wenn ausdrücklich aktiviert
+    openbao_enabled = os.getenv("OPENBAO_ENABLED", "false").lower() in (
+        "true", "1", "yes", "on"
+    )
+
+    if openbao_enabled:
+        from paas.openbao_client import OpenBaoClient, OpenBaoError
+
+        client = OpenBaoClient()
+        try:
+            secret = client.read_secret(
+                "privycloud/application/django"
+            )
+            secret_key = secret.get("SECRET_KEY")
+
+            if not secret_key:
+                raise RuntimeError(
+                    "Django SECRET_KEY fehlt im OpenBAO-Secret!"
+                )
+
+            return secret_key
+
+        except OpenBaoError as exc:
+            raise RuntimeError(
+                "Django SECRET_KEY konnte nicht aus OpenBAO geladen werden."
+            ) from exc
+
+        finally:
+            client.close()
+
+    # 3. Keine Quelle verfügbar
+    raise RuntimeError(
+        "SECRET_KEY ist nicht gesetzt. Bitte entweder die "
+        "Environment-Variable SECRET_KEY setzen oder OPENBAO_ENABLED=true "
+        "konfigurieren und das Secret in OpenBAO hinterlegen."
+    )
+
+
+SECRET_KEY = load_django_secret_key()
+
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False').lower() in ('1', 'true', 'yes')
@@ -92,21 +136,145 @@ TEMPLATES = [
 WSGI_APPLICATION = 'core.wsgi.application'
 
 
-# Database
-# https://docs.djangoproject.com/en/5.1/ref/settings/#databases
-# ------------------------------------------------------------------
-# Datenbank (SQL‑Alchemy‑kompatibel)
-# ------------------------------------------------------------------
+
+
+# --------------------------------------------------
+# Datenbank-Konfiguration
+# --------------------------------------------------
+
+DB_ENGINE = os.getenv(
+    "DB_ENGINE",
+    "django.db.backends.sqlite3"
+)
+
+
+def is_openbao_enabled():
+    return os.getenv(
+        "OPENBAO_ENABLED", "false"
+    ).lower() in ("true", "1", "yes", "on")
+
+
+def get_database_config():
+
+    # --------------------------------------------------
+    # SQLite: keine OpenBAO-Verbindung erforderlich
+    # --------------------------------------------------
+
+    if DB_ENGINE == "django.db.backends.sqlite3":
+        return {
+            "ENGINE": DB_ENGINE,
+            "NAME": os.getenv(
+                "DB_NAME",
+                BASE_DIR / "db/db.sqlite3"
+            ),
+        }
+
+    # --------------------------------------------------
+    # PostgreSQL
+    # --------------------------------------------------
+
+    if DB_ENGINE == "django.db.backends.postgresql":
+
+        required_fields = (
+            "DB_NAME",
+            "DB_USER",
+            "DB_PASSWORD",
+            "DB_HOST",
+            "DB_PORT",
+        )
+
+        # 1. Environment-Variablen bevorzugen
+        db_config = {
+            field: os.getenv(field)
+            for field in required_fields
+        }
+
+        missing_fields = [
+            field
+            for field, value in db_config.items()
+            if not value
+        ]
+
+        if not missing_fields:
+            return {
+                "ENGINE": DB_ENGINE,
+                "NAME": db_config["DB_NAME"],
+                "USER": db_config["DB_USER"],
+                "PASSWORD": db_config["DB_PASSWORD"],
+                "HOST": db_config["DB_HOST"],
+                "PORT": str(db_config["DB_PORT"]),
+                "CONN_MAX_AGE": 60,
+                "OPTIONS": {},
+            }
+
+        # 2. OpenBAO nur bei ausdrücklicher Aktivierung
+        if is_openbao_enabled():
+
+            from paas.openbao_client import (
+                OpenBaoClient,
+                OpenBaoError,
+            )
+
+            client = None
+
+            try:
+                client = OpenBaoClient()
+
+                db_secret = client.read_secret(
+                    "privycloud/database/postgres"
+                )
+
+                missing_secret_fields = (
+                    set(required_fields) - db_secret.keys()
+                )
+
+                if missing_secret_fields:
+                    raise RuntimeError(
+                        "OpenBAO-Datenbank-Secret unvollständig. "
+                        f"Fehlende Felder: "
+                        f"{', '.join(sorted(missing_secret_fields))}"
+                    )
+
+                return {
+                    "ENGINE": DB_ENGINE,
+                    "NAME": db_secret["DB_NAME"],
+                    "USER": db_secret["DB_USER"],
+                    "PASSWORD": db_secret["DB_PASSWORD"],
+                    "HOST": db_secret["DB_HOST"],
+                    "PORT": str(db_secret["DB_PORT"]),
+                    "CONN_MAX_AGE": 60,
+                    "OPTIONS": {},
+                }
+
+            except OpenBaoError as exc:
+                raise RuntimeError(
+                    "PostgreSQL-Zugangsdaten konnten "
+                    "nicht aus OpenBAO geladen werden."
+                ) from exc
+
+            finally:
+                if client is not None:
+                    client.close()
+
+        # 3. Keine vollständige Konfiguration vorhanden
+        raise RuntimeError(
+            "PostgreSQL-Konfiguration unvollständig. "
+            f"Fehlende Environment-Variablen: "
+            f"{', '.join(missing_fields)}. "
+            "Bitte entweder alle DB-Variablen setzen oder "
+            "OPENBAO_ENABLED=true konfigurieren."
+        )
+
+    raise RuntimeError(
+        f"Nicht unterstützte Datenbank-Engine: {DB_ENGINE}"
+    )
+
+
 DATABASES = {
-  'default': {
-      'ENGINE': os.getenv('DB_ENGINE', 'django.db.backends.sqlite3'),
-      'NAME': os.getenv('DB_NAME', BASE_DIR / 'db/db.sqlite3'),
-      'USER': os.getenv('DB_USER', ''),
-      'PASSWORD': os.getenv('DB_PASSWORD', ''),
-      'HOST': os.getenv('DB_HOST', ''),
-      'PORT': os.getenv('DB_PORT', ''),
-  }
+    "default": get_database_config()
 }
+
+
 
 
 # Password validation
@@ -171,9 +339,98 @@ CAPTCHA_LENGTH = 8
 #CAPTCHA_CHALLENGE_FUNCT = 'captcha.helpers.random_char_challenge'
 CAPTCHA_CHALLENGE_FUNCT = 'captcha.helpers.math_challenge'
 
-REDIS_SERVER_IP = os.getenv('REDIS_SERVER_IP', '127.0.0.1')
-REDIS_SERVER_PORT = os.getenv('REDIS_SERVER_PORT', '6379')
-REDIS_SERVER_DB = os.getenv('REDIS_SERVER_DB', '0')
+
+# --------------------------------------------------
+# Redis-Konfiguration
+# --------------------------------------------------
+
+def get_redis_config():
+
+    required_fields = (
+        "REDIS_SERVER_IP",
+        "REDIS_SERVER_PORT",
+        "REDIS_SERVER_DB",
+    )
+
+    # 1. Environment-Variablen bevorzugen
+    redis_config = {
+        field: os.getenv(field)
+        for field in required_fields
+    }
+
+    missing_fields = [
+        field
+        for field, value in redis_config.items()
+        if value is None or value == ""
+    ]
+
+    if not missing_fields:
+        return redis_config
+
+    # 2. OpenBAO nur bei ausdrücklicher Aktivierung
+    if is_openbao_enabled():
+
+        from paas.openbao_client import (
+            OpenBaoClient,
+            OpenBaoError,
+        )
+
+        client = None
+
+        try:
+            client = OpenBaoClient()
+
+            redis_secret = client.read_secret(
+                "privycloud/application/redis"
+            )
+
+            missing_secret_fields = (
+                set(required_fields) - redis_secret.keys()
+            )
+
+            if missing_secret_fields:
+                raise RuntimeError(
+                    "OpenBAO-Redis-Secret unvollständig. "
+                    f"Fehlende Felder: "
+                    f"{', '.join(sorted(missing_secret_fields))}"
+                )
+
+            return {
+                field: str(redis_secret[field])
+                for field in required_fields
+            }
+
+        except OpenBaoError as exc:
+            raise RuntimeError(
+                "Redis-Konfiguration konnte "
+                "nicht aus OpenBAO geladen werden."
+            ) from exc
+
+        finally:
+            if client is not None:
+                client.close()
+
+    # 3. Keine vollständige Konfiguration verfügbar
+    raise RuntimeError(
+        "Redis-Konfiguration unvollständig. "
+        f"Fehlende Environment-Variablen: "
+        f"{', '.join(missing_fields)}. "
+        "Bitte Redis-Variablen setzen oder "
+        "OPENBAO_ENABLED=true konfigurieren."
+    )
+
+
+REDIS_CONFIG = get_redis_config()
+
+REDIS_SERVER_IP = REDIS_CONFIG["REDIS_SERVER_IP"]
+REDIS_SERVER_PORT = REDIS_CONFIG["REDIS_SERVER_PORT"]
+REDIS_SERVER_DB = REDIS_CONFIG["REDIS_SERVER_DB"]
+
+REDIS_URL = (
+    f"redis://{REDIS_SERVER_IP}:"
+    f"{REDIS_SERVER_PORT}/{REDIS_SERVER_DB}"
+)
+
 
 
 RATELIMIT_BACKEND = 'redis'

@@ -130,18 +130,30 @@ class OpenBaoClient:
         """
         Liest ein Secret aus KV-v2.
 
-        Erlaubt sind ausschließlich Pfade unter:
-        privycloud/ssh/
+        Erlaubte Pfade
         """
 
         secret_path = secret_path.strip("/")
 
-        if not secret_path.startswith("privycloud/ssh/"):
+        allowed_prefixes = (
+            "privycloud/ssh/",
+            "privycloud/database/",
+            "privycloud/application/",
+        )
+
+        if not any(
+                secret_path.startswith(prefix)
+                for prefix in allowed_prefixes
+        ):
             raise OpenBaoError(
-                "Der Secret-Pfad muss unter privycloud/ssh/ liegen."
+                "Der Secret-Pfad liegt außerhalb "
+                "der erlaubten Bereiche."
             )
 
-        if any(part in ("", ".", "..") for part in secret_path.split("/")):
+        if any(
+                part in ("", ".", "..")
+                for part in secret_path.split("/")
+        ):
             raise OpenBaoError("Ungültiger Secret-Pfad.")
 
         self._ensure_token()
