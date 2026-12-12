@@ -30,6 +30,12 @@
     </div>
     {% if request.user.is_authenticated and request.user.is_superuser %}
     <div class="panel">
+        <form method="GET" action="{% url 'paas_host_list' %}">
+            <button>RemoteHost-Verwaltung</button>
+        </form>
+        <div class="description">Zielserver und SSH-Authentifizierung verwalten.</div>
+    </div>
+    <div class="panel">
         <form method="POST" action="{% url 'paas_images' %}">
             {% csrf_token %}
             <button>Image Verwaltung</button>

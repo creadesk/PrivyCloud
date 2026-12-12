@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% load static %}
+{% load paas_extras %}
+
+{% block title %}{{ PLATFORM_NAME }} - PaaS-Fernet-Key rotieren{% endblock %}
+
+{% block stylesheet %}
+    {{ block.super }}
+    {% static 'paas/style_ssh_credentials.css' %}
+{% endblock %}
+
+{% block headline %}{{ PLATFORM_NAME }} - Fernet-Key rotieren{% endblock %}
+
+{% block app_buttons %}
+<form method="GET" action="{% url 'paas_credential_list' %}">
+    <div class="pagination">
+        <button type="submit">Zurück zu SSH-Credentials</button>
+    </div>
+</form>
+{% endblock %}
+
+{% block content %}
+
+    {% if messages %}
+        <ul class="messages">
+            {% for message in messages %}
+                <li class="{{ message.tags }}">
+                    {{ message }}
+                </li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <div class="table-container">
+        <p><strong>Achtung:</strong> Diese Aktion verschlüsselt sämtliche in PrivyCloud gespeicherten SSH-Private-Keys mit einem neuen Fernet-Key. Der Vorgang kann nicht rückgängig gemacht werden, wenn der neue Key verloren geht.</p>
+        <ol>
+          <li>Erzeuge zuerst einen neuen Key mit <code>python manage.py generate_ssh_encryption_key</code>.</li>
+          <li>Bewahre ihn sicher auf. Trage ihn nach erfolgreicher Rotation als <code>SSH_KEY_ENCRYPTION_KEY</code> in der Laufzeitumgebung ein.</li>
+          <li>Starte anschließend <strong>alle</strong> Django-Webprozesse und Celery-Worker mit dem neuen Wert neu.</li>
+        </ol>
+        <p><strong>Wichtig:</strong> Direkt nach der Datenbankrotation können laufende Prozesse mit dem alten Key die Credentials nicht mehr entschlüsseln. Plane daher ein Wartungsfenster ein und aktualisiere die Umgebungsvariable bei allen Prozessen unmittelbar nach der Rotation.</p>
+        <form method="post" action="{% url 'paas_ssh_encryption_key_rotation' %}">
+          {% csrf_token %}
+          {{ form.non_field_errors }}
+          {% for field in form %}
+            <div class="form-group" style="margin-bottom:1rem">
+                <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                {{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+
+                {% for error in field.errors %}
+                    <p class="message error">{{ error }}
+                </p>{% endfor %}
+            </div>
+          {% endfor %}
+          <button type="submit" onclick="return confirm('Alle SSH-Credentials jetzt unwiderruflich mit dem neuen Fernet-Key verschlüsseln?')">Rotation durchführen</button>
+        </form>
+      </div>
+
+{% endblock %}

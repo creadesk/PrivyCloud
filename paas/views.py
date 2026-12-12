@@ -11,6 +11,7 @@ from django.contrib.auth.decorators import login_required, user_passes_test
 from django.utils import timezone
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.cache import never_cache
 
 from .models import ProvisionedApp, RemoteHost, AppDefinition, AppEnvVarPerApp, AppImageTag, AppVolumePerApp, \
     ConfigPatch
@@ -1451,3 +1452,246 @@ def data_import_app_def(request):
 @user_passes_test(lambda u: u.is_superuser)
 def data_import_success(request):
     return render(request, "paas/data_import_success.html", {"PLATFORM_NAME": PLATFORM_NAME})
+
+# ---------------------------------------------------------------------------
+# Verwaltung von RemoteHosts und wiederverwendbaren SSH-Credentials
+# ---------------------------------------------------------------------------
+from django.views.decorators.http import require_POST
+from .models import SSHCredential
+from .forms import RemoteHostForm, SSHCredentialForm, SSHEncryptionKeyRotationForm
+
+
+def _superuser_required(view):
+    return user_passes_test(lambda user: user.is_authenticated and user.is_superuser)(view)
+
+
+@_superuser_required
+def host_list(request):
+    hosts = RemoteHost.objects.select_related("ssh_credential").order_by("hostname")
+    credentials = SSHCredential.objects.order_by("name")
+    return render(request, "paas/host_list.html", {
+        "hosts": hosts,
+        "credentials": credentials,
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })
+
+
+@_superuser_required
+def host_create(request):
+    form = RemoteHostForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "Host wurde angelegt.")
+        return redirect("paas_host_list")
+    return render(request, "paas/host_form.html", {
+        "form": form,
+        "title": "Host anlegen",
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })
+
+
+@_superuser_required
+def host_edit(request, pk):
+    host = get_object_or_404(RemoteHost, pk=pk)
+    form = RemoteHostForm(request.POST or None, instance=host)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "Host wurde aktualisiert.")
+        return redirect("paas_host_list")
+    return render(request, "paas/host_form.html", {
+        "form": form,
+        "title": f"Host bearbeiten: {host.hostname}",
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })
+
+
+@_superuser_required
+@require_POST
+def host_delete(request, pk):
+    host = get_object_or_404(RemoteHost, pk=pk)
+    if host.provisionedapp_set.exists():
+        messages.error(request, "Host kann nicht gelöscht werden, solange Bereitstellungen darauf referenzieren.")
+    else:
+        host.delete()
+        messages.success(request, "Host wurde gelöscht.")
+    return redirect("paas_host_list")
+
+
+@_superuser_required
+def credential_list(request):
+    credentials = SSHCredential.objects.prefetch_related("remote_hosts").order_by("name")
+    return render(request, "paas/ssh_credential_list.html", {
+        "credentials": credentials,
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })
+
+
+@_superuser_required
+def credential_create(request):
+    form = SSHCredentialForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "SSH-Credential wurde verschlüsselt gespeichert.")
+        return redirect("paas_credential_list")
+    return render(request, "paas/ssh_credential_form.html", {
+        "form": form,
+        "title": "SSH-Credential anlegen",
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })
+
+
+@_superuser_required
+def credential_edit(request, pk):
+    credential = get_object_or_404(SSHCredential, pk=pk)
+
+    if request.method == "POST":
+        form = SSHCredentialForm(request.POST, instance=credential)
+    else:
+        form = SSHCredentialForm(instance=credential)
+
+    print("INITIAL:", form.initial)
+
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "SSH-Credential wurde aktualisiert.")
+        return redirect("paas_credential_list")
+
+    return render(request, "paas/ssh_credential_form.html", {
+        "form": form,
+        "title": f"Credential bearbeiten: {credential.name}",
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })
+
+
+@_superuser_required
+@require_POST
+def credential_delete(request, pk):
+    credential = get_object_or_404(SSHCredential, pk=pk)
+    if credential.remote_hosts.exists():
+        messages.error(request, "Credential wird noch von Hosts verwendet und kann nicht gelöscht werden.")
+    else:
+        credential.delete()
+        messages.success(request, "Credential wurde gelöscht.")
+    return redirect("paas_credential_list")
+
+
+@_superuser_required
+@require_POST
+def host_connection_test(request, pk):
+    host = get_object_or_404(RemoteHost, pk=pk)
+    try:
+        with _ssh_client(host) as client:
+            stdin, stdout, stderr = client.exec_command("hostname", timeout=10)
+            exit_code = stdout.channel.recv_exit_status()
+            output = stdout.read().decode("utf-8", errors="replace").strip()
+            error = stderr.read().decode("utf-8", errors="replace").strip()
+        if exit_code == 0:
+            messages.success(request, f"SSH-Verbindung erfolgreich: {output or host.hostname}")
+        else:
+            messages.error(request, f"SSH-Test fehlgeschlagen (Exit {exit_code}): {error}")
+    except Exception as exc:
+        messages.error(request, f"SSH-Verbindung fehlgeschlagen: {exc}")
+    return redirect("paas_host_list")
+
+
+@_superuser_required
+@never_cache
+@require_http_methods(["GET", "POST"])
+def ssh_encryption_key_rotation(request):
+    """Schlüsselt alle gespeicherten SSH-Private-Keys auf einen neuen Fernet-Key um."""
+    from cryptography.fernet import Fernet, InvalidToken
+
+    form = SSHEncryptionKeyRotationForm(request.POST or None)
+    rotated_count = None
+
+    if request.method == "POST" and form.is_valid():
+        old_key = form.cleaned_data["old_key"].encode("ascii", errors="strict")
+        new_key = form.cleaned_data["new_key"].encode("ascii", errors="strict")
+
+        try:
+            old_fernet = Fernet(old_key)
+            new_fernet = Fernet(new_key)
+        except (TypeError, ValueError) as exc:
+            form.add_error(None, "Mindestens einer der eingegebenen Fernet-Keys ist ungültig.")
+        else:
+            try:
+                # Erst alle Datensätze entschlüsseln und neu verschlüsseln.
+                # Änderungen erfolgen anschließend gesammelt in einer DB-Transaktion.
+                with transaction.atomic():
+
+                    credentials = list(
+                        SSHCredential.objects.select_for_update().order_by("pk")
+                    )
+
+                    replacements = []
+
+                    for credential in credentials:
+
+                        try:
+                            # Private Key entschlüsseln
+                            private_key = old_fernet.decrypt(
+                                credential.encrypted_private_key.encode("ascii")
+                            )
+
+                            # Private Key neu verschlüsseln
+                            encrypted_private_key = new_fernet.encrypt(
+                                private_key
+                            ).decode("ascii")
+
+                            # Passphrase nur entschlüsseln, wenn vorhanden
+                            if credential.encrypted_passphrase:
+
+                                passphrase = old_fernet.decrypt(
+                                    credential.encrypted_passphrase.encode("ascii")
+                                )
+
+                                encrypted_passphrase = new_fernet.encrypt(
+                                    passphrase
+                                ).decode("ascii")
+
+                            else:
+                                encrypted_passphrase = ""
+
+                        except InvalidToken as exc:
+
+                            raise ValueError(
+                                f"Credential '{credential.name}' konnte mit dem bisherigen "
+                                "Key nicht vollständig entschlüsselt werden. "
+                                "Es wurden keine Änderungen vorgenommen."
+                            ) from exc
+
+                        replacements.append((
+                            credential,
+                            encrypted_private_key,
+                            encrypted_passphrase
+                        ))
+
+                    # Erst nach erfolgreicher Entschlüsselung aller Credentials speichern
+                    for credential, encrypted_private_key, encrypted_passphrase in replacements:
+                        credential.encrypted_private_key = encrypted_private_key
+                        credential.encrypted_passphrase = encrypted_passphrase
+
+                        credential.save(
+                            update_fields=[
+                                "encrypted_private_key",
+                                "encrypted_passphrase",
+                                "updated_at"
+                            ]
+                        )
+
+                rotated_count = len(replacements)
+                messages.success(
+                    request,
+                    f"Fernet-Key-Rotation erfolgreich: {rotated_count} SSH-Credential(s) wurden umgeschlüsselt.",
+                )
+            except ValueError as exc:
+                form.add_error(None, str(exc))
+            except Exception:
+                # Keine internen Details oder Schlüsselmaterial in der Oberfläche ausgeben.
+                form.add_error(None, "Die Rotation ist fehlgeschlagen. Die Datenbanktransaktion wurde zurückgerollt.")
+
+    return render(request, "paas/ssh_encryption_key_rotation.html", {
+        "form": form,
+        "rotated_count": rotated_count,
+        "PLATFORM_NAME": PLATFORM_NAME,
+    })

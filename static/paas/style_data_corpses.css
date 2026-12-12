@@ -98,7 +98,7 @@ table form { display: inline; }
     background: #f39c12;
     border: none;
     border-radius: 5px;
-    color: #fff;
+    color: #000000;
     cursor: pointer;
     transition: background-color .3s;
 }

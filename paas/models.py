@@ -141,6 +141,56 @@ class AppImageTag(models.Model):
         return f"{self.app_definition.display_name} – {self.tag}"
 
 
+class SSHCredential(models.Model):
+    """Wiederverwendbare SSH-Zugangsdaten; Private Key und Passphrase liegen verschlüsselt vor."""
+    name = models.CharField(max_length=100, unique=True)
+    port = models.PositiveIntegerField(default=22)
+    username = models.CharField(max_length=100, default='deploy')
+
+    encrypted_private_key = models.TextField(editable=False)
+
+    encrypted_passphrase = models.TextField(
+        blank=True,
+        editable=False,
+        default=""
+    )
+
+    public_key = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "SSH-Credential"
+        verbose_name_plural = "SSH-Credentials"
+
+    def __str__(self):
+        return f"{self.name} ({self.username})"
+
+    def set_private_key(self, private_key: str):
+        from .ssh_crypto import encrypt_private_key
+        self.encrypted_private_key = encrypt_private_key(private_key)
+
+    def get_private_key(self) -> str:
+        from .ssh_crypto import decrypt_private_key
+        return decrypt_private_key(self.encrypted_private_key)
+
+    def set_passphrase(self, passphrase: str):
+        from .ssh_crypto import encrypt_private_key
+
+        if passphrase:
+            self.encrypted_passphrase = encrypt_private_key(passphrase)
+        else:
+            self.encrypted_passphrase = ""
+
+    def get_passphrase(self) -> str | None:
+        if not self.encrypted_passphrase:
+            return None
+
+        from .ssh_crypto import decrypt_private_key
+        return decrypt_private_key(self.encrypted_passphrase)
+
 class RemoteHost(models.Model):
     """Liste der Debian‑Hosts, auf denen Container laufen können."""
     hostname        = models.CharField(max_length=128, unique=True)
@@ -153,6 +203,7 @@ class RemoteHost(models.Model):
         choices=[
             ("ssh_config", "SSH-Konfiguration (~/.ssh/config)"),
             ("openbao", "OpenBAO"),
+            ("ssh_keys_in_db", "SSH-Key in Datenbank"),
         ],
         default="ssh_config",
         help_text="Legt fest, wie die SSH-Anmeldung erfolgt.",
@@ -165,6 +216,15 @@ class RemoteHost(models.Model):
             "OpenBAO-Secret-Pfad, z. B. "
             "privycloud/ssh/server01"
         ),
+    )
+
+    ssh_credential = models.ForeignKey(
+        "SSHCredential",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="remote_hosts",
+        help_text="Gemeinsam nutzbares SSH-Credential für diesen Host.",
     )
 
     # ----------   Neues Feld  ------------------------------------

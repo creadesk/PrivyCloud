@@ -48,7 +48,7 @@ form.pagination button {
     border-radius: 5px;                             /* Abgerundete Ecken */
     border: none;                                   /* Keine Rahmen */
     background-color: #f39c12;                      /* Orange */
-    color: white;                                   /* Weißer Text */
+    color: black;                                   /* Weißer Text */
     cursor: pointer;                                /* Handcursor */
     transition: background-color 0.3s ease;          /* Farbwechsel beim Hover */
 }
@@ -89,7 +89,7 @@ button[type="submit"],
     width: 100%;
     padding: 0.75rem 1rem;
     background-color: #f39c12;
-    color: #fff;
+    color: #000000;
     border: none;
     border-radius: 4px;
     font-weight: 600;

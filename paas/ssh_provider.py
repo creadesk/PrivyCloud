@@ -5,6 +5,7 @@ Zentrale SSH-Verwaltung für PrivyCloud.
 Unterstützte Provider:
 - ssh_config: Schlüssel aus ~/.ssh/config
 - openbao: Schlüssel aus OpenBAO (direkt im Arbeitsspeicher)
+- ssh_keys_in_db: Fernet-verschlüsselte Schlüssel aus der Datenbank
 
 Die Funktion ssh_client() ist ein Context-Manager.
 """
@@ -108,6 +109,57 @@ def _openbao_ssh_client(host):
         openbao.close()
 
 
+@contextmanager
+def _database_ssh_client(host):
+    """Baut eine SSH-Verbindung mit einem DB-Credential auf, ohne Key-Datei."""
+
+    credential = host.ssh_credential
+
+    if credential is None:
+        raise ValueError(
+            f"Für Host '{host.hostname}' ist kein SSH-Credential zugeordnet."
+        )
+
+    if not credential.is_active:
+        raise ValueError(
+            f"Das SSH-Credential '{credential.name}' ist deaktiviert."
+        )
+
+    private_key = credential.get_private_key()
+    passphrase = credential.get_passphrase()
+
+    pkey = _load_private_key(
+        private_key,
+        passphrase=passphrase
+    )
+
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    try:
+
+        client.connect(
+            hostname=host.hostname,
+            port=credential.port,
+            username=credential.username or host.ssh_user,
+            pkey=pkey,
+            timeout=10,
+            banner_timeout=10,
+            auth_timeout=10,
+            allow_agent=False,
+            look_for_keys=False,
+        )
+
+        yield client
+
+    finally:
+        client.close()
+
+        del private_key
+        del passphrase
+        del pkey
+
+
 
 @contextmanager
 def ssh_client(host):
@@ -135,6 +187,11 @@ def ssh_client(host):
             )
 
         with _openbao_ssh_client(host) as client:
+            yield client
+        return
+
+    if auth_method == "ssh_keys_in_db":
+        with _database_ssh_client(host) as client:
             yield client
         return
 

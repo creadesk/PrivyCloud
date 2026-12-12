@@ -64,7 +64,8 @@ body {
 
 /* Optional: Paginierungs-Buttons Styling */
 .pagination {
-    display: ruby;
+    /*display: ruby;*/
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 15px; /* Abstand zwischen den Schaltflächen */
@@ -75,7 +76,7 @@ body {
     background-color: #f39c12; /* Orange für die Schaltflächen */
     border: none;
     border-radius: 5px;
-    color: white;
+    color: black;
     cursor: pointer;
     transition: background-color 0.3s ease;
 }
@@ -97,7 +98,7 @@ body {
 }
 
 a {
-    color: whitesmoke;
+    color: black;
 }
 
 .app-version {

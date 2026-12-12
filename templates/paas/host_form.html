@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% load static %}
+{% load paas_extras %}
+
+{% block title %}{{ PLATFORM_NAME }} - PaaS-{{ title }}{% endblock %}
+
+{% block stylesheet %}
+    {{ block.super }}
+    {% static 'paas/style_remote_hosts.css' %}
+{% endblock %}
+
+{% block headline %}{{ PLATFORM_NAME }} - {{ title }}{% endblock %}
+
+{% block app_buttons %}
+    <form method="POST" action="{% url 'dashboard' %}">
+        {% csrf_token %}
+        <div class="pagination">
+            <button type="submit">Home</button>
+        </div>
+    </form>
+{% endblock %}
+
+{% block content %}
+
+<div>
+    <form method="post">
+        {% csrf_token %}
+        {{ form.as_p }}
+        <button type="submit" class="btn_list go">Speichern</button>
+    </form>
+    <form method="get" action="{% url 'paas_host_list' %}" >
+        <button type="submit" class="btn_list">Abbrechen</button>
+    </form>
+</div>
+
+{% endblock %}

@@ -26,24 +26,10 @@ class AppDefinitionAdmin(admin.ModelAdmin):
   search_fields = ('name', 'display_name')
 
 
-@admin.register(RemoteHost)
-class RemoteHostAdmin(admin.ModelAdmin):
-  list_display = (
-      'id',
-      'hostname',
-      'ip_address',
-      'ssh_user',
-      'ssh_auth_method',
-      'openbao_secret_path',
-      'current_load',
-      'nur_superuser',
-  )
-  list_filter = ('current_load', 'ssh_auth_method')
-  search_fields = (
-      'hostname',
-      'ip_address',
-      'openbao_secret_path',
-  )
+# RemoteHost wird über das PrivyCloud-Frontend verwaltet und ist bewusst
+# nicht mehr im Django-Admin registriert.
+
+# SSHCredential und RemoteHost werden ausschließlich über das PrivyCloud-Frontend verwaltet.
 
 
 @admin.register(ProvisionedApp)

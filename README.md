@@ -2,34 +2,81 @@
 
 > Eine Django‑basierte Plattform, die es Nutzern ermöglicht,
 > Container‑Apps zu deployen, zu skalieren und zu verwalten.
-> Die bereitgestellten Apps können als TOR-Hidden-Service veröffentlicht werden. 
-> Es handelt sich um ein experimentelles privates Projekt und sollte nicht ungeprüft produktiv genutzt werden.
+> Die bereitgestellten Apps können als TOR-Hidden-Service veröffentlicht werden.
 
-# Inhaltsverzeichnis
+> ***ACHTUNG: Es handelt sich um ein experimentelles privates Projekt und sollte in der Form NIEMALS produktiv oder im Internet genutzt werden.***
 
-- [Features](#features)
+---
+
+## Inhaltsverzeichnis
+
 - [Voraussetzungen](#voraussetzungen)
-  - [Redis](#1-redis-)
-  - [OpenBAO(optional)](#2-openbao-optional)
-  - [PostgreSQL-DB(optional)](#3-postgresql-db-optional)
-- [Einrichtung](#einrichtung)
-- [Tests](#tests)
-- [Zielhosts vorbereiten](#zielhosts-vorbereiten)
-- [Dienste einrichten](#dienste-einrichten)
-- [Docker](#docker)
-- [Lizenz](#lizenz)
+  - [Redis](#redis)
+    - [Redis-Installation-systemd](#redis-installation-systemd)
+    - [Redis-Installation-docker](#redis-installation-docker)
+    - [Redis-Installation-docker(mit Web-UI)](#redis-installation-dockermit-web-ui)
+    - [Redis-Verbindungstest](#redis-verbindungstest)
+  - [OpenBAO(optional)](#openbaooptional)
+    - [OpenBAO Vorbereitung](#openbao-vorbereitung)
+    - [OpenBAO-Unterstützte-Geheimnisse](#openbao-unterstützte-geheimnisse)
+      - [SSH-Schlüssel](#ssh-schlüssel)
+      - [DB-Verbindungsdaten(PostgreSQL)](#db-verbindungsdatenpostgresql-)
+      - [Django SECRET_KEY](#django-secret_key)
+      - [REDIS Verbindungsdaten](#redis-verbindungsdaten)
+    - [Zugangsdaten und Sicherheit](#zugangsdaten-und-sicherheit)
+  - [PostgreSQL-DB(optional)](#postgresql-dboptional)
+- [Ziel-Hosts Vorbereitung](#ziel-hosts-vorbereitung)
+  - [SSH-Authentifizierungsmethoden](#ssh-authentifizierungsmethoden)
+    - [ssh_config](#ssh_config)
+    - [openbao](#openbao)
+    - [ssh_keys_in_db](#ssh_keys_in_db)
+  - [Installationen](#installationen)
+  - [SSH Einrichtung](#ssh-einrichtung)
+  - [Bereinigungsroutine für Datenrückstände](#bereinigungsroutine-für-datenrückstände)
+ - [Betriebsmodus](#betriebsmodus)
+   - [Entwickler](#entwickler)
+   - [Dienste(systemd)](#dienstesystemd)
+     - [Celery](#celery)
+     - [Gunicorn](#gunicorn)
+   - [Docker](#docker)
+     - [Voraussetzungen](#voraussetzungen-1)
+     - [Image lokal erstellen](#image-lokal-erstellen-)
+     - [(Alternativ)Image herunterladen](#alternativimage-herunterladen)
+     - [Verzeichnisse anlegen](#verzeichnisse-anlegen)
+ - [Beispielkonfigurationen](#beispielkonfigurationen)
+   - [Modus: sqlite-DB + ssh_auth_method=ssh_config](#modus-sqlite-db--ssh_auth_methodssh_config)
+   - [Modus: Postgres-DB + ssh_auth_method=ssh_keys_in_db](#modus-postgres-db--ssh_auth_methodssh_keys_in_db)
+   - [Modus: Postgres-DB + ssh_auth_method=openbao](#modus-postgres-db--ssh_auth_methodopenbao)
 
-## Features
-
-- Docker‑basierte App‑Deployments welche als TOR-Hidden-Service veröffentlicht werden können.
+---
 
 ## Voraussetzungen
 
-### 1. Redis 
-- muss bereits installiert bzw. verfügbar sein
-- falls nicht wäre die einfachste Möglichkeit REDIS per Docker bereitzustellen
+### Redis
+Redis sollte aus Performance- und Sicherheitsaspekten aktuell auf dem gleichen Rechner laufen, auf dem auch Privycloud installiert ist. 
 
+Anbindung einer externen Redis Instanz sind in der aktuellen Ausbaustufe von Privycloud leider unsicher.
 
+#### Redis-Installation-systemd
+```bash
+    sudo apt install -y redis-server
+    sudo systemctl enable redis-server
+    sudo systemctl start redis-server
+
+    # Prüfen
+    sudo systemctl status redis-server
+    redis-cli ping
+    # -> PONG
+    
+    # Wenn Privycloud in Docker auf gleichem Host läuft, ist diese Einstellung notwendig.
+    # Sichere den Redis Port dann per Firewall ab.
+    sudo nano /etc/redis/redis.conf
+      --> bind 0.0.0.0
+      --> protected-mode no
+    sudo systemctl restart redis-server.service
+```
+
+#### Redis-Installation-docker
 - Docker installieren
   ```bash
   sudo apt-get update
@@ -50,53 +97,26 @@
 - REDIS Server-Only:
     ```bash
     docker run -d --name redis-stack-server --restart unless-stopped -p 6379:6379 redis/redis-stack-server:latest
-    ```
-    - Test für Zugriff per Redis-Client:
-        ```bash
-        sudo apt install redis-tools
-        redis-cli -h <dein_redis_host_ip> -p 6379
-        ```
-- (Alternativ)REDIS Server + REDIS Insight(mit Weboberfläche)
-    ```bash
+    ``` 
+
+#### Redis-Installation-docker(mit Web-UI)
+```bash
     docker run -d --name redis-stack --restart unless-stopped -p 6379:6379 -p 8001:8001 redis/redis-stack:latest
-    ```
-    - Web-Zugriff: http://<dein_redis_host_ip>:8001
+```
+> Web-Zugriff: http://<dein_redis_host_ip>:8001
 
+#### Redis-Verbindungstest
+```bash
+sudo apt install redis-tools
+redis-cli -h <dein_redis_host_ip> -p 6379
+```
 
-- Firewall freischalten
-    ```bash
-    sudo ufw allow 6379
-    sudo ufw allow 8001
-    ```
-- Installation REDIS ohne Docker
-    ```bash
-    sudo apt install -y redis-server
-    sudo systemctl enable redis-server
-    sudo systemctl start redis-server
+### OpenBAO(optional)
+Die Verwahrung von Geheimnissen sowie der Abruf zur Laufzeit kann optional mit OpenBAO erfolgen. 
 
-    # Prüfen
-    sudo systemctl status redis-server
-    redis-cli ping
-    # -> PONG
-    
-    # Wenn Redis auch im Netzwerk erreichbar sein soll:
-    sudo nano /etc/redis/redis.conf
-      --> bind 0.0.0.0
-      --> protected-mode no
-    sudo systemctl restart redis-server.service
-    ```
+Dazu ist eine HTTPS abgesicherte OpenBAO-Instanz erforderlich. Diese muss im Betrieb laufen, entsiegelt und erreichbar sein.
 
-### 2. OpenBAO (optional)
-Mit HTTPS abgesicherte OpenBAO-Instanz läuft, ist entsiegelt und erreichbar.
-
-SSH Keys können dort pro RemoteHost verwahrt werden und müssen dann nicht auf dem PrivyCloud-Rechner liegen.
-Im PrivyCloud Admin-Bereich --> unter "Target-Hosts" kann pro Host über das Feld "Ssh Auth Method" auf "OpenBAO" umgestellt werden.
-
-Wenn PostgreSQL-DB verwendet wird, können die DB-Verbindungsdaten in OpenBAO verwaltet werden.
-Dies hat den Vorteil, dass diese dann nicht im Docker Run bzw. in .env stehen müssen.
-
-Der Django SECRET_KEY sowie die REDIS-Verbindungsdaten können nun ebenfalls aus OpenBAO kommen und müssen dann nicht mehr im Docker Run bzw. in der .env stehen. 
-
+#### OpenBAO-Vorbereitung
 OpenBAO muss wie folgt vorbereitet sein:
 - KV-v2 Secret Engine unter `secret/`.
 - AppRole-Authentifizierung aktiviert.
@@ -112,6 +132,17 @@ path "secret/data/privycloud/application/django" { capabilities = ["read"] }
 path "secret/data/privycloud/application/redis" { capabilities = ["read"] }
 ```
 
+#### OpenBAO-Unterstützte-Geheimnisse
+SSH Keys können dort pro RemoteHost verwahrt werden.
+Im PrivyCloud Dashboard --> unter "RemoteHost-Verwaltung" kann pro Host über das Feld "Ssh Auth Method" auf "OpenBAO" umgestellt werden.
+
+Wenn PostgreSQL-DB verwendet wird, können die DB-Verbindungsdaten in OpenBAO verwaltet werden.
+Dies hat den Vorteil, dass diese dann nicht im Docker Run bzw. in .env stehen müssen.
+
+Der Django SECRET_KEY sowie die REDIS-Verbindungsdaten können ebenfalls aus OpenBAO kommen und müssen dann nicht mehr im Docker Run bzw. in der .env stehen. 
+
+
+###### SSH-Schlüssel
 Die SSH-Schlüssel werden unter eindeutigen Pfaden gespeichert:
 
 ```
@@ -127,6 +158,8 @@ Das SSH-Secret enthält folgende Felder:
 | `hostname`    | Zielhost(nur Doku)            |
 | `port`        | SSH-Port                      |
 
+
+###### DB-Verbindungsdaten(PostgreSQL) 
 Die DB-Verbindungsdaten(PostgreSQL) werden unter diesem Pfaden gespeichert:
 
 ```
@@ -143,6 +176,8 @@ Das DB-Secret enthält folgende Felder:
 | `DB_PORT`     | Port                         |
 | `DB_USER`     | User                         |
 
+
+###### Django SECRET_KEY
 Der Django SECRET_KEY wird unter diesem Pfaden gespeichert:
 
 ```
@@ -155,6 +190,8 @@ Das Django-Secret enthält folgende Felder:
 |--------------|-------------------|
 | `SECRET_KEY` | django secret key |
 
+
+###### REDIS Verbindungsdaten
 Die REDIS Verbindungsdaten werden unter diesem Pfaden gespeichert:
 
 ```
@@ -171,211 +208,110 @@ Das Redis-Secret enthält folgende Felder:
 
 #### Zugangsdaten und Sicherheit
   
-  Die Authentifizierung erfolgt über AppRole mit, RoleID, SecretID, TLS-Zertifikatsprüfung anhand einer privaten CA.
+Die Authentifizierung erfolgt über AppRole mit, RoleID, SecretID, TLS-Zertifikatsprüfung anhand einer privaten CA.
 
-  Die RoleID wird über die Umgebungsvariable `OPENBAO_ROLE_ID` bereitgestellt.  
-  
-  Die SecretID wird nicht in der `.env`-Datei gespeichert.  
+Die RoleID wird über die Umgebungsvariable `OPENBAO_ROLE_ID` bereitgestellt.  
 
-  
-  **Systemd-Betrieb:**  
-  
-  Die SecretID liegt unter:  
-  
-  ```
-  /etc/privycloud/openbao_secret_id
-  ```
-  
-  Sie wird über `LoadCredential` an Gunicorn und Celery übergeben.  
+Die SecretID wird nicht in der `.env`-Datei gespeichert.  
 
   
-  **Manueller Betrieb (**`runserver_plus`**):**  
+###### Systemd-Betrieb  
   
-  Die SecretID wird direkt aus derselben geschützten Datei gelesen.  
-  
-  Dateiberechtigungen:  
-  
-  ```
-  Eigentümer: root
-  Gruppe:     user
-  Rechte:     640
-  ```
-  
-  Das CA-/Sub-CA -Zertifikatsbundle für TLS liegt unter:  
-  
-  ```
-  /etc/privycloud/pki/openbao-ca-chain.pem
-  ```
-  
-  Die TLS-Zertifikatsprüfung ist immer aktiviert.
+Die SecretID liegt unter:  
 
-  > Eine Schritt-für-Schritt Anleitung zum Thema OpenBAO und HTTPS ohne DNS in privaten Netzen findest du hier: //Link folgt//  
-
-
-### 3. PostgreSQL-DB (optional)
-  > CREATE USER privycloud WITH PASSWORD 'EIN_SICHERES_PASSWORT';
-  
-  > CREATE DATABASE privycloud_db OWNER privycloud;
-
-  > GRANT ALL PRIVILEGES ON DATABASE privycloud_db TO privycloud;
-
-  > GRANT CONNECT ON DATABASE privycloud_db TO privycloud;
-
-  > GRANT USAGE, CREATE ON SCHEMA public TO privycloud; 
-
-
-## Einrichtung
-
-### 1. Klone das Repository
-```bash
-sudo apt install git
-
-git clone https://github.com/creadesk/PrivyCloud.git
-
-Alternativ:
-git clone https://codeberg.org/creadesk/PrivyCloud.git
-
-cd PrivyCloud
-
-mkdir logs
-mkdir db
+```
+/etc/privycloud/openbao_secret_id
 ```
 
-### 2. Virtuelle Umgebung erstellen
-```bash
-sudo apt install python-is-python3
+Sie wird über `LoadCredential` an Gunicorn und Celery übergeben.  
 
-sudo apt install python3.12-venv
+  
+###### Manueller Betrieb(runserver_plus)  
+  
+Die SecretID wird direkt aus derselben geschützten Datei gelesen.  
 
-python -m venv .venv
+Dateiberechtigungen:  
 
-source .venv/bin/activate
+```
+Eigentümer: root
+Gruppe:     user
+Rechte:     640
 ```
 
-### 3. Abhängigkeiten installieren
-```bash
-pip install -r requirements.txt
+Das CA-/Sub-CA -Zertifikatsbundle für TLS liegt unter:  
+
+```
+/etc/privycloud/pki/openbao-ca-chain.pem
 ```
 
-### 4. .env-Datei anlegen:
+Die TLS-Zertifikatsprüfung ist immer aktiviert.
 
-```bash
-nano .env
-```
 
-```dotenv
-# Django SECRET_KEY optional über OpenBAO, alternativ als env
-SECRET_KEY='<lange_zufällige_zeichenkette>'
-# Nur in Testsystemen auf True setzen
-DEBUG=False
-ALLOWED_HOSTS=127.0.0.1,localhost
-STRING_TO_ADMIN_PAGE=<beliebige_individuelle_zeichenkette>/
+### PostgreSQL-DB(optional)
+Bei Verwendung einer PostgreSQL-DB muss diese entsprechend vorbereitet werden:
+> CREATE USER privycloud WITH PASSWORD 'EIN_SICHERES_PASSWORT';
+  
+> CREATE DATABASE privycloud_db OWNER privycloud;
 
-# Schalte den IP‑Filter ein/aus
-ADMIN_IP_LIMITER_ENABLED=True
+> GRANT ALL PRIVILEGES ON DATABASE privycloud_db TO privycloud;
 
-# Definiere die zulässigen privaten Netzwerke
-PRIVATE_IP_RANGES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8
-# > **Hinweis**: Wenn `PRIVATE_IP_RANGES` leer oder nicht gesetzt ist, wird die Middleware auf die RFC‑1918‑Standardwerte zurückfallen.
+> GRANT CONNECT ON DATABASE privycloud_db TO privycloud;
 
-# Datenbank - sqlite
-#DB_ENGINE=django.db.backends.sqlite3
-#DB_NAME=db/db.sqlite3
-# Datenbank - postgres
-DB_ENGINE=django.db.backends.postgresql
-# postgres Verbindungsdaten optional über OpenBAO, alternativ als env
-#DB_HOST=
-#DB_PORT=
-#DB_NAME=
-#DB_USER=
-#DB_PASSWORD=
+> GRANT USAGE, CREATE ON SCHEMA public TO privycloud; 
 
-# Redis
-# redis-Verbindungsdaten optional über OpenBAO, alternativ als env
-#REDIS_SERVER_IP=
-#REDIS_SERVER_PORT=
-#REDIS_SERVER_DB=
 
-CAPTCHA_TEST_MODE=False
+## Ziel-Hosts Vorbereitung
+> Auf jeden Host auf dem Privycloud Apps bereitstellen soll, sind bestimmte Vorbereitungen notwendig.
+> 
+> Wenn auch bzw. nur lokal bereitgestellt werden soll, sind diese Schritte analog auch für den lokalen Host durchzuführen.
+> 
+> Privycloud baut SSH Verbindungen zu den jeweiligen Ziel-Hosts auf. Es gibt keinen eigenen Agenten auf den Systemen.
 
-# OpenBAO
-OPENBAO_ENABLED=False
-OPENBAO_ROLE_ID=<openbao_role_id>
-OPENBAO_URL=https://<openbao_host>:<openbao_port>
-OPENBAO_KV_MOUNT=<openbao_mount>
-OPENBAO_KV_VERSION=2
-OPENBAO_CA_CERT=/etc/privycloud/pki/<openbao_ssl_ca_and_sub_ca_bundle>.pem
-```
+### SSH-Authentifizierungsmethoden
+> Aktuell werden 3 verschiedene SSH-Authentifizierungsmethoden unterstützt (ssh_config, openbao, ssh_keys_in_db). 
+#### ssh_config
+>Die SSH-Authentifizierungsmethode `ssh_config` nutzt ab v0.1.0  die in `~/.ssh/config` hinterlegten Keys.
+> 
+>Stelle bei Verwendung dieser Methode sicher, dass der deploy user ein gültiges private Key‑File ohne Passphrase hat, was die Berechtigungen 600 besitzt.
+> 
+> Bitte beachte, dass diese Methode aufgrund der unverschlüsselten Key-Datei auf dem Dateisystem ein Sicherheitsrisiko darstellt.
 
-### 5. Datenbank migrieren
-```bash
-python manage.py makemigrations
+#### openbao
+> Alternativ dazu kann ab Version v0.2.1 OpenBAO angebunden werden. Siehe [OpenBAO(optional)](#openbaooptional) und [SSH-Schlüssel](#ssh-schlüssel) 
 
-python manage.py migrate
-```
+#### ssh_keys_in_db
+> Eine weitere Alternative wurde mit v0.2.4 implementiert. Mit der SSH-Authentifizierungsmethode: `ssh_keys_in_db` werden die SSH-Private-Keys als Fernet-verschlüsselte `SSHCredential`-Datensätze in der DB gespeichert. Ein Credential kann mehreren RemoteHosts zugeordnet werden. Mit Passphrase geschützte Keys werden unterstützt.
+> 1. Einen Fernet-Schlüssel erzeugen: `python manage.py generate_ssh_encryption_key`.
+>
+> 2. Den ausgegebenen Schlüssel separat sichern und als `SSH_KEY_ENCRYPTION_KEY` Umgebungsvariable setzen. Der Schlüssel wird nicht in der Datenbank gespeichert.
+> **Wichtig**: Ohne denselben `SSH_KEY_ENCRYPTION_KEY` können gespeicherte Credentials nicht entschlüsselt werden. Den Schlüssel daher unabhängig von Datenbank-Backups sichern.
+>
+> 3. Superuser können die Rotation im Web-UI unter **SSH-Credentials → Fernet-Key rotieren** ausführen. 
+> Zuvor einen neuen Key mit `python manage.py generate_ssh_encryption_key` erzeugen und sicher verwahren. 
+> Im Formular den bisherigen Key sowie den neuen Key zweimal eingeben. 
+>Die Anwendung entschlüsselt zunächst alle Credentials und schreibt die neu verschlüsselten Werte anschließend innerhalb einer Datenbanktransaktion. 
+>Kann ein Credential nicht entschlüsselt werden, wird die gesamte Transaktion abgebrochen.
+>Nach erfolgreicher Rotation muss `SSH_KEY_ENCRYPTION_KEY` in der Laufzeitumgebung auf den neuen Wert gesetzt und es muss ein Neustart erfolgen. 
+>Bis dahin können die laufenden Prozesse die rotierten Credentials nicht mehr verwenden. 
+>Die Rotation daher in einem Wartungsfenster durchführen. Der neue Key wird weder in der Datenbank noch durch die Rotationsansicht gespeichert oder ausgegeben.
 
-### 6. Superuser anlegen
-```bash
-python manage.py createsuperuser
-```
 
-### ~~7. Datenbank-Import Startkonfiguration~~
-~~- mindestens benötigte Datensätze in sqlite db einfügen~~
-```bash
-(entfernt)
-```
-
-### 8. Server+Celery starten
-```bash
-python manage.py runserver_plus --addrport 0.0.0.0:8000 --loglevel debug
-```
-
-### 9. Web-Zugriff
-User: 
-http://127.0.0.1:8000
-
-Admin (siehe env "STRING_TO_ADMIN_PAGE"):
-http://127.0.0.1:8000/<wie_in_env_datei_gesetzt>
-
-Flower/Celery:
-http://127.0.0.1:5555
-
-## Tests
-
-#### Unit Tests (Code Testing)
-```bash
-coverage erase
-redis-cli -h <your_redis_host> FLUSHDB # rate-limiting zurücksetzen
-coverage run --branch manage.py test # am Ende des Testlaufs muss ein "OK" stehen
-coverage report --fail-under=98 # Testabdeckung muss mind. 98% sein
-coverage html # htmlcov/index.html wird erzeugt --> kann im Web-Browser aufgerufen werden, um Details zu sehen 
-```
-#### E2E Tests (Frontend Testing)
-```bash
-redis-cli -h <your_redis_host> FLUSHDB # rate-limiting zurücksetzen
-pytest tests/e2e -m e2e --headed --slowmo 2000 # playwright testet bestimmte Frontend-Aktivitäten
-```
-
-## Zielhosts vorbereiten
-- wenn auch bzw. nur lokal bereitgestellt werden soll, sind diese Schritte analog auch für den lokalen Host durchzuführen
-
+### Installationen
 #### Docker installieren
 ```bash
 sudo apt-get update
-
 sudo apt-get install -y docker.io   # oder: docker-ce für die offizielle Docker‑Repo
 ```
-
 #### SSH installieren
 ```bash
 sudo apt install ssh
 ```
-
 #### TOR installieren
 ```bash
 sudo apt install tor
 ```
 
+### SSH Einrichtung
 #### Neuen Benutzer "deploy" erstellen
 ```bash
 sudo adduser --disabled-password --gecos "" deploy
@@ -388,9 +324,13 @@ sudo usermod -aG docker deploy
 ```
 
 #### Auf dem Master-Host
+> Erzeuge den key **OHNE** Passphrase, wenn du SSH-Authentifizierungsmethode `ssh_config` oder `openbao` verwenden möchtest
+
+> Erzeuge den key **MIT** Passphrase, wenn du SSH-Authentifizierungsmethode `ssh_keys_in_db` verwenden möchtest
+
+Key Erzeugung
 ```bash
 ssh-keygen -t ed25519 -C "celery-deploy-key" -f ~/.ssh/deploy_key
---> key ohne Passphrase, Passphrase Abfrage mit Enter überspringen
 ```
 Du bekommst ~/.ssh/deploy_key (privat) und ~/.ssh/deploy_key.pub (öffentlich)
 
@@ -430,24 +370,20 @@ sudo ufw enable
 ssh -i ~/.ssh/deploy_key deploy@<ZIEL_IP>
 ```
 
-#### Sicherstellen, dass `deploy` nur `sudo docker …` ausführen kann, keine anderen Root‑Kommandos
-```bash
-sudo nano /etc/sudoers.d/99_deploy_docker
-deploy ALL=(root) NOPASSWD: /usr/bin/docker
-```
-
 Um systemd-Units nach einem *Boot* ohne User‑Login automatisch zu starten, muss der User **lingering** aktiviert haben:
 ```bash
 sudo loginctl enable-linger deploy
 ```
 
-#### Auf dem lokalen System: Sicherstellen, dass Python/Celery den Private Key lesen kann
+#### Für SSH-Authentifizierungsmethode `ssh_keys_in_db` und `openbao` sollte der Private Key jetzt an einem sicheren Ort (z.B. Passwortmanager) gespeichert werden. Anschließen sollte der Privyte Key aus dem Dateisystem gelöscht werden.
+#### Folgende Punkte sind nur notwendig bei SSH-Authentifizierungsmethode `ssh_config`.
+Auf dem lokalen System: Sicherstellen, dass Python/Celery den Private Key lesen kann
+
 ```bash
 sudo chown <app_user>:<app_user> ~/.ssh/deploy_key
 sudo chmod 600 ~/.ssh/deploy_key
 ```
-
-#### ssh Konfiguration auf lokalem System
+ssh Konfiguration auf lokalem System
 ```bash
 nano ~/.ssh/config
 ```
@@ -457,17 +393,20 @@ Host <ZIEL_IP>
     User deploy
     IdentityFile <PFAD_ZUM_KEY>
 ```
->Der Client nutzt ab v0.1.0 ausschließlich die in `~/.ssh/config` hinterlegten Keys.
->Stelle sicher, dass der deploy user ein gültiges private Key‑File hat
->(keine Passphrase), was die Berechtigungen 600 besitzt.
-
-> Alternativ dazu kann ab Version v0.2.1 OpenBAO angebunden werden. Siehe [OpenBAO](#2-openbao-optional) 
 
 
-#### Bereinigungsroutine für Datenrückstände
+### Bereinigungsroutine für Datenrückstände
+Im Folgenden eine Methode, um Datenrückstände von gelöschten Deployments auf den Ziel-Hosts automatisiert zyklisch zu entfernen. 
+
+***!!! Prüfe und teste das unbedingt, bevor du es einsetzt !!! Es wird unter root ausgeführt und kann bei falscher Konfiguration bzw. Handhabung das komplette System zerstören. Zudem besteht bei falschen Berechtigungen ein Sicherheitsrisiko. Das Skript sollte nicht wie hier beschrieben im home Verzeichnis des deploy Users liegen!!! Im Zweifel entwickel bitte eine eigene/bessere Lösung !!!***  
+
+<details>
+<summary>Lösung anzeigen - Verwendung NICHT empfohlen !!</summary>
+
 ```bash
 sudo nano /home/deploy/cleanup_data_corpses.sh
 ```
+
 ```bash
 #!/usr/bin/env bash
 # -----------------------------------------------------------------------
@@ -617,11 +556,140 @@ sudo crontab -e
 ```bash
 */5 * * * * /home/deploy/cleanup_data_corpses.sh
 ```
+</details>
 
-## Dienste einrichten
-Falls die Anwendung permanent laufen soll. 
+## Betriebsmodus
 
-### Celery
+### Entwickler
+
+#### Repository klonen und einrichten
+```bash
+sudo apt install git
+cd ~
+git clone https://github.com/creadesk/PrivyCloud.git
+Alternativ:
+git clone https://codeberg.org/creadesk/PrivyCloud.git
+cd PrivyCloud
+mkdir logs
+mkdir db
+```
+
+#### Virtuelle Umgebung erstellen und aktivieren
+```bash
+sudo apt install python-is-python3
+sudo apt install python3.12-venv
+python -m venv .venv
+source .venv/bin/activate
+```
+
+#### Abhängigkeiten installieren
+```bash
+pip install -r requirements.txt
+```
+
+#### .env-Datei anlegen:
+
+```bash
+nano .env
+```
+
+```dotenv
+# Django SECRET_KEY optional über OpenBAO, alternativ als env
+SECRET_KEY='<lange_zufällige_zeichenkette>'
+# Nur in Testsystemen auf True setzen
+DEBUG=False
+ALLOWED_HOSTS=127.0.0.1,localhost
+STRING_TO_ADMIN_PAGE=<beliebige_individuelle_zeichenkette>/
+
+# Schalte den IP‑Filter ein/aus
+ADMIN_IP_LIMITER_ENABLED=True
+
+# Definiere die zulässigen privaten Netzwerke
+PRIVATE_IP_RANGES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8
+# > **Hinweis**: Wenn `PRIVATE_IP_RANGES` leer oder nicht gesetzt ist, wird die Middleware auf die RFC‑1918‑Standardwerte zurückfallen.
+
+# Datenbank - sqlite
+DB_ENGINE=django.db.backends.sqlite3
+DB_NAME=db/db.sqlite3
+
+# Datenbank - postgres
+#DB_ENGINE=django.db.backends.postgresql
+# postgres Verbindungsdaten optional über OpenBAO, alternativ als env
+#DB_HOST=
+#DB_PORT=
+#DB_NAME=
+#DB_USER=
+#DB_PASSWORD=
+
+# Redis
+# redis-Verbindungsdaten optional über OpenBAO, alternativ als env
+# achtung: aktuell keine Anmeldung unterstützt... Redis nur lokal und mit Firewall betreiben!
+#REDIS_SERVER_IP=
+#REDIS_SERVER_PORT=
+#REDIS_SERVER_DB=
+
+CAPTCHA_TEST_MODE=False
+
+# SSH-Authentifizierungsmethode: openbao
+OPENBAO_ENABLED=False
+OPENBAO_ROLE_ID=<openbao_role_id>
+OPENBAO_URL=https://<openbao_host>:<openbao_port>
+OPENBAO_KV_MOUNT=<openbao_mount>
+OPENBAO_KV_VERSION=2
+OPENBAO_CA_CERT=/etc/privycloud/pki/<openbao_ssl_ca_and_sub_ca_bundle>.pem
+
+# SSH-Authentifizierungsmethode: ssh_keys_in_db
+SSH_KEY_ENCRYPTION_KEY=<fernet_key>
+```
+
+#### Datenbank migrieren
+```bash
+python manage.py makemigrations
+python manage.py migrate
+```
+
+#### Superuser anlegen
+```bash
+python manage.py createsuperuser
+```
+
+#### Server+Celery starten
+```bash
+python manage.py runserver_plus --addrport 0.0.0.0:8000 --loglevel debug
+```
+
+#### Web-Zugriff
+User: 
+http://127.0.0.1:8000
+
+Flower/Celery:
+http://127.0.0.1:5555
+
+**ACHTUNG**: Port 5555/Flower ist durch keinerlei Authentifizierung geschützt. 
+Nur lokal betreiben und per Firewall schützen.
+
+
+#### Unit Tests (Code Testing)
+```bash
+coverage erase
+redis-cli -h <your_redis_host> FLUSHDB # rate-limiting zurücksetzen
+coverage run --branch manage.py test # am Ende des Testlaufs muss ein "OK" stehen
+coverage report --fail-under=98 # Testabdeckung muss mind. 98% sein
+coverage html # htmlcov/index.html wird erzeugt --> kann im Web-Browser aufgerufen werden, um Details zu sehen 
+```
+#### E2E Tests (Frontend Testing)
+```bash
+redis-cli -h <your_redis_host> FLUSHDB # rate-limiting zurücksetzen
+pytest tests/e2e -m e2e --headed --slowmo 2000 # playwright testet bestimmte Frontend-Aktivitäten
+```
+
+
+
+
+### Dienste(systemd)
+> Für den Betrieb per systemd sind 2 Dienste erforderlich. Ein Dienst für Celery und ein Dienst für Gunicorn. ***ACHTUNG: Betreibe die Dienste niemals ohne zusätzliche Schutzmaßnahmen im Internet. Beachte, dass Flower einen völlig ungeschützten Port 5555 öffnet.*** 
+
+#### Celery
 ```bash
 sudo nano /etc/systemd/system/celery_privycld.service
 ```
@@ -656,7 +724,7 @@ Prüfung logs:
 sudo journalctl -xe -u celery_privycld.service
 ```
 
-### Gunicorn
+#### Gunicorn
 ```bash
 sudo nano /etc/systemd/system/gunicorn_privycld.service
 ```
@@ -687,10 +755,9 @@ Prüfung logs:
 sudo journalctl -xe -u gunicorn_privycld.service
 ```
 
-
-## Docker
+### Docker
 ### Voraussetzungen
-Schritte aus Kapitel [Voraussetzungen](#voraussetzungen) und [Zielhosts vorbereiten](#zielhosts-vorbereiten) durchführen
+Die relevanten Schritte aus Kapitel [Voraussetzungen](#voraussetzungen) und [Ziel-Hosts Vorbereitung](#ziel-hosts-vorbereitung) müssen entsprechend durchgeführt werden.
 
 User in Docker Gruppe aufnehmen
 ```bash
@@ -698,31 +765,25 @@ sudo usermod -aG docker $USER
 sudo reboot
 ```
 
+Das Docker-Image kann entweder selbst aus dem Repository erstellt, oder von einer Container-Registry heruntergeladen werden.
+
 ### Image lokal erstellen 
 ```bash
 sudo apt install -y docker.io
 sudo apt install -y docker-buildx
-
 sudo apt install -y git
-
 git clone https://github.com/creadesk/PrivyCloud.git
-
 Alternativ:
 git clone https://codeberg.org/creadesk/PrivyCloud.git
-
 cd PrivyCloud
-
 DOCKER_BUILDKIT=1 docker build -t privycloud:latest .
 
 ```
 ### (Alternativ)Image herunterladen
 ```bash
 mkdir PrivyCloud
-
 cd PrivyCloud
-
 docker pull ghcr.io/creadesk/privycloud:latest
-
 Alternativ:
 docker pull codeberg.org/creadesk/privycloud:latest
 ```
@@ -732,9 +793,9 @@ mkdir -p ./zdockerdata/media
 mkdir -p ./zdockerdata/logs
 mkdir -p ./zdockerdata/db
 ```
-### Container starten
-Im folgenden beispielhafte Betriebsvarianten. 
-#### Modus: sqlite-DB + ohne OpenBAO
+
+### Beispielkonfigurationen
+#### Modus: sqlite-DB + ssh_auth_method=`ssh_config`
 Keine besonderen Voraussetzungen notwendig.
 ```bash
 docker run -d \
@@ -767,9 +828,9 @@ docker run -d \
   -e IP_RATELIMIT_PER_MINUTE=10 \
   <docker_image_name>
 ```
-#### Modus: Postgres-DB + ohne OpenBAO
+#### Modus: Postgres-DB + ssh_auth_method=`ssh_keys_in_db`
 Voraussetzungen: 
-- PostgreSQL-DB, siehe  [PostgreSQL-DB(optional)](#3-postgresql-db-optional)
+- PostgreSQL-DB, siehe  [PostgreSQL-DB](#postgresql-dboptional)
 ```bash
 docker run -d \
   --name "privycloud" \
@@ -779,7 +840,7 @@ docker run -d \
   -v "$(pwd)/zdockerdata/media:/app/media" \
   -v "$(pwd)/zdockerdata/logs:/app/logs" \
   -v "$(pwd)/zdockerdata/db:/app/db" \
-  -v ~/.ssh:/home/$(id -un)/.ssh:ro \
+  -e SSH_KEY_ENCRYPTION_KEY=<fernet_key>
   -e HOST_UID=$(id -u) \
   -e HOST_GID=$(id -g) \
   -e HOST_UNAME=$(id -un) \
@@ -806,10 +867,10 @@ docker run -d \
   <docker_image_name>
 ```
 
-#### Modus: Postgres-DB + mit OpenBAO
+#### Modus: Postgres-DB + ssh_auth_method=`openbao`
 Voraussetzungen: 
-- [PostgreSQL-DB](#3-postgresql-db-optional)
-- [OpenBAO](#2-openbao-optional)
+- [PostgreSQL-DB](#postgresql-dboptional)
+- [OpenBAO](#openbaooptional)
 ```bash
 docker run -d \
   --name "privycloud" \
@@ -844,6 +905,3 @@ docker run -d \
   <docker_image_name>
 ```
 
-## Lizenz
-
-MIT

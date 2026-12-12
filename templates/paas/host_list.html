@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% load static %}
+{% load paas_extras %}
+
+{% block title %}{{ PLATFORM_NAME }} - PaaS-RemoteHosts{% endblock %}
+
+{% block stylesheet %}
+    {{ block.super }}
+    {% static 'paas/style_remote_hosts.css' %}
+{% endblock %}
+
+{% block headline %}{{ PLATFORM_NAME }} - PaaS-RemoteHosts{% endblock %}
+
+{% block app_buttons %}
+<form method="POST" action="{% url 'dashboard' %}">
+    {% csrf_token %}
+    <div class="pagination">
+        <button type="submit">Home</button>
+    </div>
+</form>
+{% endblock %}
+
+{% block content %}
+
+{% if messages %}
+    <ul class="messages">
+        {% for message in messages %}
+            <li class="{{ message.tags }}">
+                {{ message }}
+            </li>
+        {% endfor %}
+    </ul>
+{% endif %}
+
+
+<div class="table-container">
+
+    <table>
+        <thead>
+            <tr>
+                <th colspan="6" >
+                    <form method="get" action="{% url 'paas_host_create' %}" >
+                        <div class="pagination">
+                            <button type="submit">Host hinzufügen</button>
+                        </div>
+                    </form>
+                    <form method="get" action="{% url 'paas_credential_list' %}" >
+                        <div class="pagination">
+                            <button type="submit">SSH-Credentials verwalten</button>
+                        </div>
+                    </form>
+                </th>
+            </tr>
+            <tr>
+                <th>Hostname</th>
+                <th>IP-Adresse</th>
+                <th>SSH-Benutzer</th>
+                <th>Authentifizierung</th>
+                <th>Credential / Secret</th>
+                <th>Aktionen</th>
+            </tr>
+        </thead>
+        <tbody>
+{% for host in hosts %}<tr><td>{{ host.hostname }}</td><td>{{ host.ip_address }}</td><td>{{ host.ssh_user }}</td><td>{{ host.get_ssh_auth_method_display }}</td><td>{% if host.ssh_auth_method == 'ssh_keys_in_db' %}{{ host.ssh_credential|default:'Nicht zugeordnet' }}{% elif host.ssh_auth_method == 'openbao' %}{{ host.openbao_secret_path }}{% else %}~/.ssh/config{% endif %}</td>
+    <td>
+        <form method="get" action="{% url 'paas_host_edit' host.pk %}" style="display:flex;margin: 5px;">
+            <button type="submit">Bearbeiten</button>
+        </form>
+        <form method="post" action="{% url 'paas_host_test' host.pk %}" style="display:flex;margin: 5px;">
+            {% csrf_token %}
+            <button type="submit">Verbindung testen</button>
+        </form>
+        <form method="post" action="{% url 'paas_host_delete' host.pk %}" style="display:flex;margin: 5px;" onsubmit="return confirm('Host wirklich löschen?')">
+            {% csrf_token %}
+            <button type="submit">Löschen</button>
+        </form>
+    </td></tr>
+{% empty %}<tr><td colspan="6">Noch keine Hosts angelegt.</td></tr>{% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

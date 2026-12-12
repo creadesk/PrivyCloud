@@ -19,6 +19,7 @@ DASHBOARD_TITLE = "PrivyCloud - Apps"
 BTN_CAPTCHA_SUBMIT = "Senden"
 BTN_LOGIN = "Anmelden"
 BTN_APP_DEPLOYMENT = "App Bereitstellung"
+BTN_REMOTEHOST_VERW = "RemoteHost-Verwaltung"
 BTN_NEW_APP = "Neue App bereitstellen"
 BTN_HOME = "Home"
 BTN_IMAGE_MANAGEMENT = "Image Verwaltung"
@@ -36,7 +37,6 @@ LNK_APP_VOLUMES = "App Volumes"
 LNK_DEPLOYMENT_LIMITS = "Deployment‑Limits"
 LNK_PATCH_CONFIGURATIONS = "Patch Configurations"
 LNK_PROVISIONED_APPS = "Provisioned Apps"
-LNK_TARGET_HOSTS = "Target-Hosts"
 LNK_VIEW_SITE = "View site"
 BTN_LOGOUT = "Logout"
 
@@ -139,6 +139,43 @@ def test_superuser_login_and_navigation(live_server, page: Page, superuser):
     click_button(page, BTN_HOME)
     expect(page.get_by_role("button", name=BTN_APP_DEPLOYMENT)).to_be_visible()
 
+    # RemoteHost-Verwaltung
+    click_button(page, BTN_REMOTEHOST_VERW)
+    expect(page.get_by_text("PrivyCloud - PaaS-RemoteHosts")).to_be_visible()
+
+    # Host hinzufügen
+    BTN_HOST_ADD="Host hinzufügen"
+    click_button(page, BTN_HOST_ADD)
+    expect(page.get_by_text("PrivyCloud - Host anlegen")).to_be_visible()
+
+    # Abbrechen
+    BTN_CANCEL = "Abbrechen"
+    click_button(page, BTN_CANCEL)
+    expect(page.get_by_text("PrivyCloud - PaaS-RemoteHosts")).to_be_visible()
+
+    # SSH-Credentials verwalten
+    BTN_SSH_CRED = "SSH-Credentials verwalten"
+    click_button(page, BTN_SSH_CRED)
+    expect(page.get_by_text("PrivyCloud - SSH-Credentials")).to_be_visible()
+
+    # Credential hinzufügen
+    BTN_SSH_CRED_ADD = "Credential hinzufügen"
+    click_button(page, BTN_SSH_CRED_ADD)
+    expect(page.get_by_text("PrivyCloud - SSH-Credential anlegen")).to_be_visible()
+
+    # Abbrechen
+    click_button(page, BTN_CANCEL)
+    expect(page.get_by_text("PrivyCloud - SSH-Credentials")).to_be_visible()
+
+    # Zur Host-Verwaltung
+    BTN_GO_TO_HOST_ADMIN = "Zur Host-Verwaltung"
+    click_button(page, BTN_GO_TO_HOST_ADMIN)
+    expect(page.get_by_text("PrivyCloud - PaaS-RemoteHosts")).to_be_visible()
+
+    # Zurück zum Dashboard
+    click_button(page, BTN_HOME)
+    expect(page.get_by_role("button", name=BTN_APP_DEPLOYMENT)).to_be_visible()
+
     # Image-Verwaltung
     click_button(page, BTN_IMAGE_MANAGEMENT)
     expect(page.get_by_text("Docker Images – PrivyCloud")).to_be_visible()
@@ -229,10 +266,6 @@ def test_superuser_login_and_navigation(live_server, page: Page, superuser):
     # Link "Provisioned Apps" klicken
     admin_page.get_by_role("link", name=LNK_PROVISIONED_APPS).click()
     expect(admin_page.get_by_text("Select Provisioned App to change")).to_be_visible()
-
-    # Link "Target-Hosts" klicken
-    admin_page.get_by_role("link", name=LNK_TARGET_HOSTS).click()
-    expect(admin_page.get_by_text("Select Target-Host to change")).to_be_visible()
 
     # Link "View site" klicken
     admin_page.get_by_role("link", name=LNK_VIEW_SITE).click()
