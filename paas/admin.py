@@ -14,6 +14,10 @@ from django_celery_beat.models import (
     PeriodicTask, IntervalSchedule, CrontabSchedule,
     SolarSchedule, ClockedSchedule
 )
+from paas.tls.models import (
+    ProvisionTLS,
+    ProvisionTLSService,
+)
 
 @admin.register(AppImageTag)
 class AppImageTagAdmin(admin.ModelAdmin):
@@ -60,6 +64,18 @@ class ConfigPatchAdmin(admin.ModelAdmin):
   list_filter = ('action',)
   search_fields = ('app__name', 'volume__app__name', 'target_file')
 
+'''
+# Clearnet TLS
+@admin.register(ProvisionTLS)
+class ProvisionTLSAdmin(admin.ModelAdmin):
+  list_display = ('id', 'provision', 'status', 'private_key', 'server_certificate', 'fullchain_certificate', 'log', 'created_at', 'updated_at', 'requested_services')
+  search_fields = ('id', 'provision', 'status', 'private_key', 'server_certificate', 'fullchain_certificate', 'log', 'created_at', 'updated_at', 'requested_services')
+
+@admin.register(ProvisionTLSService)
+class ProvisionTLSServiceAdmin(admin.ModelAdmin):
+  list_display = ('id', 'tls', 'service', 'backend_port', 'tls_port', 'enabled')
+  search_fields = ('id', 'tls', 'service', 'backend_port', 'tls_port', 'enabled')
+'''
 
 for model in [PeriodicTask, IntervalSchedule, CrontabSchedule, SolarSchedule, ClockedSchedule]:
     try:

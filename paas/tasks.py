@@ -14,7 +14,6 @@ from tornado.gen import sleep
 
 from .models import ProvisionedApp, RemoteHost, AppDefinition, AppEnvVarPerApp, AppVolumePerApp, ConfigPatch
 from celery import shared_task # celery framework
-from celery import app # celery app datei
 import logging
 import re
 from django.core.exceptions import ValidationError
@@ -317,6 +316,37 @@ def _cleanup_provision(provision: ProvisionedApp) -> bool:
     onion_address = provision.onion_address
 
     with _ssh_client(host) as ssh:
+
+        # 0. TLS-Konfigurationen und Zertifikate entfernen
+        try:
+
+            _cleanup_tls_for_provision(
+                ssh,
+                provision,
+            )
+
+            provision.log += (
+                "\nTLS-Konfigurationen und Zertifikate entfernt."
+            )
+
+        except Exception as exc:
+
+            logger.exception(
+                "TLS-Bereinigung für Provision %s fehlgeschlagen.",
+                provision.id,
+            )
+
+            provision.status = "error"
+
+            provision.log += (
+                "\n✗ TLS-Bereinigung fehlgeschlagen."
+                f"\nFehler: {type(exc).__name__}: {exc}"
+                "\nContainer wurde vorsichtshalber nicht entfernt."
+            )
+
+            provision.save()
+
+            return False
 
         # 1. Container entfernen
         if container_id:
@@ -1303,3 +1333,1340 @@ def update_app_task(self, provision_id: int, new_image: str):
         )
 
         raise self.retry(exc=exc, countdown=60)
+
+
+
+
+
+
+
+
+
+# ================================================================
+# TLS over rootless NGINX
+# ================================================================
+
+import ipaddress
+import uuid
+
+from django.utils import timezone
+
+from .tls.models import (
+    ProvisionTLS,
+    ProvisionTLSService,
+)
+
+from .tls.services import get_available_services
+from .tls.nginx import build_nginx_config
+from .tls.validators import validate_tls_files
+
+
+TLS_PORT_START = 8443
+TLS_PORT_END = 8999
+
+NGINX_BINARY = "/usr/sbin/nginx"
+NGINX_SERVICE = "privycloud-nginx"
+
+
+# ----------------------------------------------------------------
+# Remote-Pfade
+# ----------------------------------------------------------------
+
+def _get_tls_remote_paths(host):
+
+    username = host.ssh_user
+
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", username):
+        raise ValueError("Ungültiger SSH-Benutzername.")
+
+    base = f"/home/{username}/privycloud-nginx"
+
+    return {
+        "base": base,
+        "certs": f"{base}/certs",
+        "conf": f"{base}/conf.d",
+        "lock": f"{base}/.tls-operation.lock",
+    }
+
+
+# ----------------------------------------------------------------
+# Remote-Kommandos
+# ----------------------------------------------------------------
+
+def _tls_run(ssh, command):
+
+    exit_code, output, err = _run_cmd(ssh, command)
+
+    if exit_code != 0:
+        raise RuntimeError(
+            err or output or f"Remote-Kommando fehlgeschlagen: {command}"
+        )
+
+    return output
+
+
+def _tls_mkdir(ssh, path, mode="700"):
+
+    _tls_run(
+        ssh,
+        f"mkdir -p -m {mode} {shlex.quote(path)}"
+    )
+
+
+def _tls_write_remote_file(ssh, path, content):
+
+    sftp = ssh.open_sftp()
+
+    try:
+        with sftp.open(path, "wb") as remote_file:
+            remote_file.write(content)
+
+    finally:
+        sftp.close()
+
+
+def _tls_read_remote_file(ssh, path):
+
+    sftp = ssh.open_sftp()
+
+    try:
+        with sftp.open(path, "rb") as remote_file:
+            return remote_file.read()
+
+    except IOError:
+        return None
+
+    finally:
+        sftp.close()
+
+
+def _tls_remove_remote_file(ssh, path):
+
+    _run_cmd(
+        ssh,
+        f"rm -f -- {shlex.quote(path)}"
+    )
+
+
+# ----------------------------------------------------------------
+# Hostweite Sperre
+#
+# Verhindert, dass zwei TLS-Tasks gleichzeitig Ports reservieren
+# oder dieselben NGINX-Konfigurationen verändern.
+#
+# Die Sperre wird über mkdir atomar angelegt.
+# ----------------------------------------------------------------
+
+def _tls_acquire_lock(ssh, lock_path):
+
+    exit_code, _, err = _run_cmd(
+        ssh,
+        f"mkdir {shlex.quote(lock_path)}"
+    )
+
+    if exit_code != 0:
+        raise RuntimeError(
+            "Auf diesem Host läuft bereits eine TLS-Operation "
+            "oder eine vorherige Operation hat ihre Sperre "
+            f"nicht entfernt: {err}"
+        )
+
+
+def _tls_release_lock(ssh, lock_path):
+
+    _tls_run(
+        ssh,
+        f"rmdir -- {shlex.quote(lock_path)}"
+    )
+
+@contextlib.contextmanager
+def _tls_host_lock(ssh, lock_path):
+    """
+    Hostweite TLS-Sperre.
+
+    Die SSH-Verbindung muss während der gesamten Verwendung
+    dieses Context-Managers geöffnet bleiben.
+    """
+
+    _tls_acquire_lock(ssh, lock_path)
+
+    try:
+        yield
+
+    except BaseException:
+        # Ursprünglichen Fehler nicht durch einen Fehler
+        # beim Freigeben der Sperre überschreiben.
+        try:
+            _tls_release_lock(ssh, lock_path)
+        except Exception:
+            logger.exception(
+                "TLS-Sperre konnte nach einem Fehler "
+                "nicht freigegeben werden: %s",
+                lock_path,
+            )
+
+        raise
+
+    else:
+        _tls_release_lock(ssh, lock_path)
+
+# ----------------------------------------------------------------
+# NGINX-Konfiguration testen und reloaden
+# ----------------------------------------------------------------
+
+def _tls_nginx_test(ssh, base):
+
+    command = (
+        f"{shlex.quote(NGINX_BINARY)} "
+        f"-t "
+        f"-p {shlex.quote(base + '/')}"
+        f" -c nginx.conf"
+    )
+
+    _tls_run(ssh, command)
+
+
+def _tls_nginx_reload(ssh):
+
+    _tls_run(
+        ssh,
+        f"systemctl --user reload {shlex.quote(NGINX_SERVICE)}"
+    )
+
+
+# ----------------------------------------------------------------
+# Freien TLS-Port ermitteln
+#
+# Die hostweite Sperre muss während der gesamten Reservierung
+# und Konfigurationsänderung gehalten werden.
+# ----------------------------------------------------------------
+
+def _reserve_tls_port(ssh):
+
+    exit_code, output, err = _run_cmd(
+        ssh,
+        "ss -H -ltn"
+    )
+
+    if exit_code != 0:
+        raise RuntimeError(
+            f"Portprüfung fehlgeschlagen: {err}"
+        )
+
+    used_ports = set()
+
+    for line in output.splitlines():
+
+        parts = line.split()
+
+        if len(parts) < 4:
+            continue
+
+        address = parts[3]
+
+        try:
+            port = int(address.rsplit(":", 1)[1])
+            used_ports.add(port)
+
+        except (ValueError, IndexError):
+            continue
+
+    for port in range(TLS_PORT_START, TLS_PORT_END + 1):
+
+        if port not in used_ports:
+            return port
+
+    raise RuntimeError(
+        "Keine freien TLS-Ports im Bereich "
+        f"{TLS_PORT_START}-{TLS_PORT_END} verfügbar."
+    )
+
+
+# ----------------------------------------------------------------
+# Vorhandene NGINX-Konfigurationen sichern
+# ----------------------------------------------------------------
+
+def _tls_backup_configs(ssh, conf_dir, provision_id):
+
+    backups = {}
+
+    for service_name in ("web", "api", "api2"):
+
+        filename = (
+            f"privycloud_{provision_id}_{service_name}.conf"
+        )
+
+        path = f"{conf_dir}/{filename}"
+
+        backups[path] = _tls_read_remote_file(
+            ssh,
+            path
+        )
+
+    return backups
+
+
+# ----------------------------------------------------------------
+# Konfigurationen wiederherstellen
+# ----------------------------------------------------------------
+
+def _tls_restore_configs(ssh, backups):
+
+    for path, content in backups.items():
+
+        if content is None:
+
+            _tls_remove_remote_file(
+                ssh,
+                path
+            )
+
+        else:
+
+            temp_path = path + ".rollback"
+
+            _tls_write_remote_file(
+                ssh,
+                temp_path,
+                content
+            )
+
+            _tls_run(
+                ssh,
+                f"mv -f -- "
+                f"{shlex.quote(temp_path)} "
+                f"{shlex.quote(path)}"
+            )
+
+
+# ----------------------------------------------------------------
+# Zertifikatsdateien auf dem Remote-Host installieren
+# ----------------------------------------------------------------
+
+def _tls_install_certificates(
+    ssh,
+    cert_dir,
+    key_data,
+    cert_data,
+    chain_data,
+):
+
+    _tls_mkdir(ssh, cert_dir)
+
+    key_path = f"{cert_dir}/server.key.pem"
+    cert_path = f"{cert_dir}/server.cert.pem"
+    chain_path = f"{cert_dir}/fullchain.cert.pem"
+
+    _tls_write_remote_file(
+        ssh,
+        key_path,
+        key_data
+    )
+
+    _tls_write_remote_file(
+        ssh,
+        cert_path,
+        cert_data
+    )
+
+    _tls_write_remote_file(
+        ssh,
+        chain_path,
+        chain_data
+    )
+
+    _tls_run(
+        ssh,
+        f"chmod 600 {shlex.quote(key_path)} && "
+        f"chmod 644 "
+        f"{shlex.quote(cert_path)} "
+        f"{shlex.quote(chain_path)}"
+    )
+
+    return {
+        "key": key_path,
+        "certificate": cert_path,
+        "fullchain": chain_path,
+    }
+
+
+# ----------------------------------------------------------------
+# TLS-Konfigurationen einer Provision vollständig entfernen
+# ----------------------------------------------------------------
+
+def _cleanup_tls_for_provision(ssh, provision):
+    """
+    Entfernt alle NGINX-TLS-Konfigurationen und Zertifikate
+    einer Provision.
+
+    Die Funktion wird innerhalb einer bestehenden SSH-Verbindung
+    aufgerufen und verwendet dieselbe hostweite TLS-Sperre wie
+    enable_tls_task und disable_tls_service_task.
+
+    Bei einem Fehler beim NGINX-Test oder Reload wird versucht,
+    die ursprünglichen Konfigurationen wiederherzustellen.
+    """
+
+    paths = _get_tls_remote_paths(provision.host)
+
+    base = paths["base"]
+    conf_dir = paths["conf"]
+    certs_dir = paths["certs"]
+    lock_path = paths["lock"]
+
+    provision_id = provision.id
+
+    services = ("web", "api", "api2")
+
+    moved_configs = []
+
+    # Basisverzeichnis sicherstellen, damit die Lock-Datei
+    # angelegt werden kann.
+    _tls_mkdir(ssh, base)
+
+    with _tls_host_lock(ssh, lock_path):
+
+        try:
+
+            # ----------------------------------------------------
+            # 1. Vorhandene NGINX-Konfigurationen sichern
+            # ----------------------------------------------------
+
+            for service_name in services:
+
+                filename = (
+                    f"privycloud_{provision_id}_"
+                    f"{service_name}.conf"
+                )
+
+                config_path = f"{conf_dir}/{filename}"
+
+                backup_path = (
+                    f"{config_path}.delete-{uuid.uuid4().hex}"
+                )
+
+                # Prüfen, ob die Datei existiert.
+                # Die Shell-Bedingung liefert auch bei einer
+                # nicht vorhandenen Datei Exit-Code 0.
+
+                _, stdout, _ = _run_cmd(
+                    ssh,
+                    (
+                        f"if [ -f {shlex.quote(config_path)} ]; "
+                        f"then printf 'present'; "
+                        f"else printf 'absent'; fi"
+                    ),
+                )
+
+                if stdout.strip() != "present":
+                    continue
+
+                # Vorhandene Konfiguration aus conf.d entfernen.
+                # Die Backup-Datei endet nicht auf .conf und wird
+                # daher nicht mehr von NGINX eingebunden.
+
+                _tls_run(
+                    ssh,
+                    (
+                        f"mv -- "
+                        f"{shlex.quote(config_path)} "
+                        f"{shlex.quote(backup_path)}"
+                    ),
+                )
+
+                moved_configs.append(
+                    (config_path, backup_path)
+                )
+
+            # ----------------------------------------------------
+            # 2. NGINX nur neu laden, wenn Dateien entfernt wurden
+            # ----------------------------------------------------
+
+            if moved_configs:
+
+                _tls_nginx_test(
+                    ssh,
+                    base,
+                )
+
+                _tls_nginx_reload(ssh)
+
+            # ----------------------------------------------------
+            # 3. Backup-Dateien entfernen
+            # ----------------------------------------------------
+
+            for config_path, backup_path in moved_configs:
+
+                try:
+
+                    _tls_run(
+                        ssh,
+                        f"rm -f -- {shlex.quote(backup_path)}",
+                    )
+
+                except Exception:
+
+                    logger.warning(
+                        "TLS-Backup konnte nicht entfernt werden: %s",
+                        backup_path,
+                        exc_info=True,
+                    )
+
+            # ----------------------------------------------------
+            # 4. Zertifikatsverzeichnisse der Provision entfernen
+            # ----------------------------------------------------
+
+            # Die Zertifikate werden erst nach erfolgreichem
+            # NGINX-Reload gelöscht, damit NGINX nicht mehr auf
+            # diese privaten Schlüssel zugreift.
+
+            _tls_run(
+                ssh,
+                (
+                    f"if [ -d {shlex.quote(certs_dir)} ]; then "
+                    f"find {shlex.quote(certs_dir)} "
+                    f"-mindepth 1 -maxdepth 1 "
+                    f"-type d "
+                    f"-name {shlex.quote(f'provision_{provision_id}_*')} "
+                    f"-exec rm -rf -- {{}} +; "
+                    f"fi"
+                ),
+            )
+
+            logger.info(
+                "TLS-Konfigurationen und Zertifikate für "
+                "Provision %s entfernt.",
+                provision_id,
+            )
+
+        except Exception:
+
+            # ----------------------------------------------------
+            # 5. Rollback bei Fehlern
+            # ----------------------------------------------------
+
+            if moved_configs:
+
+                try:
+
+                    for config_path, backup_path in reversed(
+                        moved_configs
+                    ):
+
+                        _tls_run(
+                            ssh,
+                            (
+                                f"if [ -f {shlex.quote(backup_path)} ]; "
+                                f"then mv -- "
+                                f"{shlex.quote(backup_path)} "
+                                f"{shlex.quote(config_path)}; "
+                                f"fi"
+                            ),
+                        )
+
+                    _tls_nginx_test(
+                        ssh,
+                        base,
+                    )
+
+                    _tls_nginx_reload(ssh)
+
+                    logger.info(
+                        "TLS-Rollback für Provision %s erfolgreich.",
+                        provision_id,
+                    )
+
+                except Exception:
+
+                    logger.exception(
+                        "TLS-Rollback für Provision %s fehlgeschlagen. "
+                        "NGINX-Konfiguration bitte manuell prüfen.",
+                        provision_id,
+                    )
+
+            raise
+
+
+
+# ----------------------------------------------------------------
+# TLS-Aktivierung
+# ----------------------------------------------------------------
+
+@shared_task(
+    bind=True,
+    name="paas.enable_tls_task",
+)
+def enable_tls_task(self, tls_id):
+
+    tls = None
+
+    backups = {}
+    cert_dir = None
+    remote_changed = False
+
+    try:
+
+        # --------------------------------------------------------
+        # 1. Daten laden
+        # --------------------------------------------------------
+
+        tls = ProvisionTLS.objects.select_related(
+            "provision__host",
+            "provision__app",
+        ).get(pk=tls_id)
+
+        provision = tls.provision
+        host = provision.host
+
+        if provision.status != "running":
+            raise RuntimeError(
+                "Provision ist nicht aktiv."
+            )
+
+        if provision.expires_at:
+            if provision.expires_at <= timezone.now():
+                raise RuntimeError(
+                    "Provision ist bereits abgelaufen."
+                )
+
+        target_ip = str(host.ip_address)
+
+        ipaddress.ip_address(target_ip)
+
+        # --------------------------------------------------------
+        # 2. Ausgewählte Dienste prüfen
+        # --------------------------------------------------------
+
+        available = get_available_services(provision)
+
+        if not available:
+            raise RuntimeError(
+                "Keine veröffentlichten Backend-Ports vorhanden."
+            )
+
+        requested_services = tls.requested_services or []
+
+        if not isinstance(requested_services, list):
+            raise RuntimeError(
+                "Ungültige Dienst-Auswahl in ProvisionTLS."
+            )
+
+        if not requested_services:
+            raise RuntimeError(
+                "Keine TLS-Dienste ausgewählt."
+            )
+
+        allowed_services = {"web", "api", "api2"}
+
+        if len(requested_services) != len(set(requested_services)):
+            raise RuntimeError(
+                "Die Dienst-Auswahl enthält Duplikate."
+            )
+
+        if not set(requested_services).issubset(allowed_services):
+            raise RuntimeError(
+                "Die Dienst-Auswahl enthält ungültige Einträge."
+            )
+
+        for service_name in requested_services:
+
+            if service_name not in available:
+                raise RuntimeError(
+                    f"Backend-Dienst {service_name} existiert nicht."
+                )
+
+        # --------------------------------------------------------
+        # 3. Zertifikatsdateien erneut validieren
+        # --------------------------------------------------------
+
+        with (
+            tls.private_key.open("rb") as key_file,
+            tls.server_certificate.open("rb") as cert_file,
+            tls.fullchain_certificate.open("rb") as chain_file,
+        ):
+
+            validate_tls_files(
+                key_file,
+                cert_file,
+                chain_file,
+                target_ip,
+            )
+
+            key_file.seek(0)
+            cert_file.seek(0)
+            chain_file.seek(0)
+
+            key_data = key_file.read()
+            cert_data = cert_file.read()
+            chain_data = chain_file.read()
+
+        if not key_data or not cert_data or not chain_data:
+            raise RuntimeError(
+                "Mindestens eine Zertifikatsdatei ist leer."
+            )
+
+        # --------------------------------------------------------
+        # 4. Status aktualisieren
+        # --------------------------------------------------------
+
+        tls.status = "pending"
+        tls.log = "TLS-Aktivierung läuft."
+
+        tls.save(
+            update_fields=[
+                "status",
+                "log",
+                "updated_at",
+            ]
+        )
+
+        # --------------------------------------------------------
+        # 5. SSH-Verbindung öffnen
+        # --------------------------------------------------------
+
+        with _ssh_client(host) as ssh:
+
+            paths = _get_tls_remote_paths(host)
+
+            base = paths["base"]
+            conf_dir = paths["conf"]
+            certs_dir = paths["certs"]
+            lock_path = paths["lock"]
+
+            # Verzeichnisse sicherstellen.
+            # Das Basisverzeichnis muss existieren,
+            # bevor die Sperre angelegt werden kann.
+
+            _tls_mkdir(ssh, base)
+            _tls_mkdir(ssh, conf_dir)
+            _tls_mkdir(ssh, certs_dir)
+
+            # ----------------------------------------------------
+            # 6. Hostweite TLS-Sperre erwerben
+            # ----------------------------------------------------
+
+            # WICHTIG:
+            # _tls_host_lock übernimmt Erwerb und Freigabe.
+            # Innerhalb dieses Blocks NICHT zusätzlich
+            # _tls_acquire_lock oder _tls_release_lock aufrufen.
+
+            with _tls_host_lock(ssh, lock_path):
+
+                provision.refresh_from_db(fields=["status"])
+
+                if provision.status != "running":
+                    raise RuntimeError(
+                        "TLS-Aktivierung abgebrochen: "
+                        "Provision wird gerade gelöscht oder ist nicht mehr aktiv."
+                    )
+
+                try:
+
+                    # ------------------------------------------------
+                    # 7. Vorhandene Konfigurationen sichern
+                    # ------------------------------------------------
+
+                    backups = _tls_backup_configs(
+                        ssh,
+                        conf_dir,
+                        provision.id,
+                    )
+
+                    # Bereits aktive TLS-Dienste lesen.
+                    # Bei einer Erneuerung behalten wir deren Ports.
+
+                    old_services = {
+                        item.service: item
+                        for item in tls.services.filter(
+                            enabled=True
+                        )
+                    }
+
+                    # ------------------------------------------------
+                    # 8. Neues Zertifikatsverzeichnis anlegen
+                    # ------------------------------------------------
+
+                    operation_id = uuid.uuid4().hex
+
+                    cert_dir = (
+                        f"{certs_dir}/"
+                        f"provision_{provision.id}_"
+                        f"{operation_id}"
+                    )
+
+                    certificate_paths = _tls_install_certificates(
+                        ssh,
+                        cert_dir,
+                        key_data,
+                        cert_data,
+                        chain_data,
+                    )
+
+                    # ------------------------------------------------
+                    # 9. Neue NGINX-Konfigurationen erstellen
+                    # ------------------------------------------------
+
+                    created_services = []
+
+                    for service_name in requested_services:
+
+                        backend_port = int(
+                            available[service_name]
+                        )
+
+                        # Bei einer Erneuerung den bisherigen
+                        # TLS-Port beibehalten.
+
+                        old_service = old_services.get(service_name)
+
+                        if old_service:
+
+                            tls_port = int(old_service.tls_port)
+
+                        else:
+
+                            # Neuen freien TLS-Port reservieren.
+                            # Die Host-Sperre ist zu diesem Zeitpunkt aktiv.
+
+                            tls_port = _reserve_tls_port(ssh)
+
+                        config = build_nginx_config(
+                            tls_port=tls_port,
+                            backend_port=backend_port,
+                            certificate_path=certificate_paths["fullchain"],
+                            private_key_path=certificate_paths["key"],
+                        )
+
+                        filename = (
+                            f"privycloud_{provision.id}_"
+                            f"{service_name}.conf"
+                        )
+
+                        final_path = f"{conf_dir}/{filename}"
+                        temp_path = f"{final_path}.new"
+
+                        # Ab hier können Änderungen an der
+                        # NGINX-Konfiguration entstehen.
+                        # Deshalb muss bei einem Fehler ein Rollback
+                        # versucht werden.
+
+                        remote_changed = True
+
+                        # Zuerst temporäre Konfiguration schreiben.
+
+                        _tls_write_remote_file(
+                            ssh,
+                            temp_path,
+                            config.encode("utf-8"),
+                        )
+
+                        # Danach atomar an die endgültige Stelle verschieben.
+
+                        _tls_run(
+                            ssh,
+                            f"chmod 644 {shlex.quote(temp_path)} && "
+                            f"mv -f -- "
+                            f"{shlex.quote(temp_path)} "
+                            f"{shlex.quote(final_path)}"
+                        )
+
+                        created_services.append({
+                            "service": service_name,
+                            "backend_port": backend_port,
+                            "tls_port": tls_port,
+                            "config_path": final_path,
+                        })
+
+                    # ------------------------------------------------
+                    # 10. Nicht mehr ausgewählte Dienste entfernen
+                    # ------------------------------------------------
+
+                    for service_name in ("web", "api", "api2"):
+
+                        if service_name in requested_services:
+                            continue
+
+                        filename = (
+                            f"privycloud_{provision.id}_"
+                            f"{service_name}.conf"
+                        )
+
+                        config_path = f"{conf_dir}/{filename}"
+
+                        # Auch das Entfernen einer vorhandenen
+                        # Konfiguration ist eine Remote-Änderung.
+
+                        remote_changed = True
+
+                        _tls_remove_remote_file(
+                            ssh,
+                            config_path,
+                        )
+
+                    # ------------------------------------------------
+                    # 11. NGINX-Konfiguration testen
+                    # ------------------------------------------------
+
+                    _tls_nginx_test(
+                        ssh,
+                        base,
+                    )
+
+                    # ------------------------------------------------
+                    # 12. Rootless NGINX neu laden
+                    # ------------------------------------------------
+
+                    _tls_nginx_reload(ssh)
+
+                    # ------------------------------------------------
+                    # 13. Erst nach erfolgreichem Reload DB aktualisieren
+                    # ------------------------------------------------
+
+                    with transaction.atomic():
+
+                        # Alte Dienst-Einträge ersetzen.
+
+                        tls.services.all().delete()
+
+                        for item in created_services:
+
+                            ProvisionTLSService.objects.create(
+                                tls=tls,
+                                service=item["service"],
+                                backend_port=item["backend_port"],
+                                tls_port=item["tls_port"],
+                                enabled=True,
+                            )
+
+                        tls.status = "active"
+
+                        tls.log = (
+                            "TLS erfolgreich aktiviert.\n"
+                            + "\n".join(
+                                (
+                                    f"{item['service']}: "
+                                    f"https://{target_ip}:{item['tls_port']} "
+                                    f"-> HTTP :{item['backend_port']}"
+                                )
+                                for item in created_services
+                            )
+                        )
+
+                        tls.save(
+                            update_fields=[
+                                "status",
+                                "log",
+                                "updated_at",
+                            ]
+                        )
+
+                except Exception:
+
+                    # ------------------------------------------------
+                    # 14. Rollback bei Fehlern
+                    # ------------------------------------------------
+
+                    # Dieser Code läuft noch:
+                    # - innerhalb der SSH-Verbindung
+                    # - innerhalb der Host-Sperre
+
+                    if remote_changed:
+
+                        try:
+
+                            _tls_restore_configs(
+                                ssh,
+                                backups,
+                            )
+
+                            _tls_nginx_test(
+                                ssh,
+                                base,
+                            )
+
+                            _tls_nginx_reload(ssh)
+
+                            logger.info(
+                                "TLS-Rollback für Provision %s erfolgreich.",
+                                provision.id,
+                            )
+
+                        except Exception:
+
+                            logger.exception(
+                                "TLS-Rollback für Provision %s fehlgeschlagen. "
+                                "Remote-Konfiguration bitte manuell prüfen.",
+                                provision.id,
+                            )
+
+                    # ------------------------------------------------
+                    # 15. Temporäre Zertifikate entfernen
+                    # ------------------------------------------------
+
+                    if cert_dir:
+
+                        try:
+
+                            _tls_run(
+                                ssh,
+                                f"rm -rf -- {shlex.quote(cert_dir)}",
+                            )
+
+                        except Exception:
+
+                            logger.exception(
+                                "Temporäres Zertifikatsverzeichnis "
+                                "konnte nicht entfernt werden: %s",
+                                cert_dir,
+                            )
+
+                    # Ursprünglichen Fehler weitergeben.
+                    raise
+
+        # --------------------------------------------------------
+        # 16. Erfolgreich abgeschlossen
+        # --------------------------------------------------------
+
+        logger.info(
+            "TLS für Provision %s erfolgreich aktiviert.",
+            provision.id,
+        )
+
+        return tls.id
+
+    except Exception as exc:
+
+        # --------------------------------------------------------
+        # 17. Fehler protokollieren
+        # --------------------------------------------------------
+
+        logger.exception(
+            "TLS-Aktivierung für TLS-ID %s fehlgeschlagen.",
+            tls_id,
+        )
+
+        if tls:
+
+            tls.status = "error"
+
+            tls.log = (
+                "TLS-Aktivierung fehlgeschlagen: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            tls.save(
+                update_fields=[
+                    "status",
+                    "log",
+                    "updated_at",
+                ]
+            )
+
+        raise
+
+
+# ----------------------------------------------------------------
+# TLS-Dienst deaktivieren
+# ----------------------------------------------------------------
+
+@shared_task(
+    bind=True,
+    name="paas.disable_tls_service_task",
+)
+def disable_tls_service_task(self, service_id):
+
+    service = None
+    tls = None
+
+    config_path = None
+    backup_path = None
+
+    config_moved = False
+    rollback_successful = True
+
+    try:
+
+        # --------------------------------------------------------
+        # 1. Daten laden
+        # --------------------------------------------------------
+
+        service = ProvisionTLSService.objects.select_related(
+            "tls__provision__host",
+        ).get(pk=service_id)
+
+        tls = service.tls
+        provision = tls.provision
+        host = provision.host
+
+        if not service.enabled:
+            return service.id
+
+        if provision.status != "running":
+            raise RuntimeError(
+                "Provision ist nicht aktiv."
+            )
+
+        if tls.status != "pending":
+            raise RuntimeError(
+                "TLS-Status ist nicht pending. "
+                "Deaktivierung wurde nicht gestartet."
+            )
+
+        # --------------------------------------------------------
+        # 2. Remote-Pfade bestimmen
+        # --------------------------------------------------------
+
+        paths = _get_tls_remote_paths(host)
+
+        base = paths["base"]
+        conf_dir = paths["conf"]
+        lock_path = paths["lock"]
+
+        filename = (
+            f"privycloud_{provision.id}_"
+            f"{service.service}.conf"
+        )
+
+        config_path = f"{conf_dir}/{filename}"
+        backup_path = f"{config_path}.disable-tmp"
+
+        # --------------------------------------------------------
+        # 3. SSH-Verbindung öffnen
+        # --------------------------------------------------------
+
+        with _ssh_client(host) as ssh:
+
+            # ----------------------------------------------------
+            # 4. Hostweite TLS-Sperre erwerben
+            # ----------------------------------------------------
+
+            # Dieselbe Sperre wie bei enable_tls_task.
+            # _tls_host_lock übernimmt Erwerb und Freigabe.
+
+            with _tls_host_lock(ssh, lock_path):
+
+                try:
+
+                    # ------------------------------------------------
+                    # 5. Vorhandensein der Konfiguration prüfen
+                    # ------------------------------------------------
+
+                    _tls_run(
+                        ssh,
+                        f"test -f {shlex.quote(config_path)}",
+                    )
+
+                    # ------------------------------------------------
+                    # 6. Eventuelle alte Backup-Datei entfernen
+                    # ------------------------------------------------
+
+                    _tls_run(
+                        ssh,
+                        f"rm -f -- {shlex.quote(backup_path)}",
+                    )
+
+                    # ------------------------------------------------
+                    # 7. Konfiguration zunächst umbenennen
+                    # ------------------------------------------------
+
+                    _tls_run(
+                        ssh,
+                        (
+                            f"mv -- "
+                            f"{shlex.quote(config_path)} "
+                            f"{shlex.quote(backup_path)}"
+                        ),
+                    )
+
+                    config_moved = True
+
+                    # ------------------------------------------------
+                    # 8. NGINX-Konfiguration prüfen
+                    # ------------------------------------------------
+
+                    _tls_nginx_test(
+                        ssh,
+                        base,
+                    )
+
+                    # ------------------------------------------------
+                    # 9. Rootless NGINX neu laden
+                    # ------------------------------------------------
+
+                    _tls_nginx_reload(ssh)
+
+                    # ------------------------------------------------
+                    # 10. Backup nach erfolgreichem Reload löschen
+                    # ------------------------------------------------
+
+                    try:
+
+                        _tls_run(
+                            ssh,
+                            f"rm -f -- {shlex.quote(backup_path)}",
+                        )
+
+                    except Exception:
+
+                        # Die Deaktivierung war bereits erfolgreich.
+                        # Eine übrig gebliebene Backup-Datei ist
+                        # kein Grund, den aktiven NGINX-Zustand
+                        # wieder zurückzusetzen.
+
+                        logger.warning(
+                            "Temporäre TLS-Konfiguration konnte "
+                            "nicht gelöscht werden: %s",
+                            backup_path,
+                            exc_info=True,
+                        )
+
+                except Exception:
+
+                    # ------------------------------------------------
+                    # 11. Rollback bei Fehlern
+                    # ------------------------------------------------
+
+                    if config_moved:
+
+                        try:
+
+                            # Ursprüngliche Konfiguration wiederherstellen.
+
+                            _tls_run(
+                                ssh,
+                                (
+                                    f"mv -- "
+                                    f"{shlex.quote(backup_path)} "
+                                    f"{shlex.quote(config_path)}"
+                                ),
+                            )
+
+                            # Wiederhergestellte Konfiguration prüfen.
+
+                            _tls_nginx_test(
+                                ssh,
+                                base,
+                            )
+
+                            # Alten NGINX-Zustand wieder aktivieren.
+
+                            _tls_nginx_reload(ssh)
+
+                            logger.info(
+                                "TLS-Rollback für Provision %s, "
+                                "Dienst %s erfolgreich.",
+                                provision.id,
+                                service.service,
+                            )
+
+                        except Exception:
+
+                            rollback_successful = False
+
+                            logger.exception(
+                                "TLS-Rollback für Provision %s, "
+                                "Dienst %s fehlgeschlagen. "
+                                "Remote-Konfiguration bitte prüfen.",
+                                provision.id,
+                                service.service,
+                            )
+
+                    raise
+
+        # --------------------------------------------------------
+        # 12. Datenbank erst nach erfolgreichem NGINX-Reload ändern
+        # --------------------------------------------------------
+
+        with transaction.atomic():
+
+            # Service-Datensatz erneut sperren, damit parallele
+            # Datenbankänderungen nicht unbemerkt überschrieben werden.
+
+            service = ProvisionTLSService.objects.select_for_update().get(
+                pk=service_id
+            )
+
+            tls = ProvisionTLS.objects.select_for_update().get(
+                pk=service.tls_id
+            )
+
+            service.enabled = False
+
+            service.save(
+                update_fields=["enabled"]
+            )
+
+            remaining_services = tls.services.filter(
+                enabled=True
+            ).exists()
+
+            tls.status = (
+                "active" if remaining_services else "disabled"
+            )
+
+            tls.log = (
+                f"TLS-Dienst {service.get_service_display()} "
+                f"erfolgreich deaktiviert."
+            )
+
+            tls.save(
+                update_fields=[
+                    "status",
+                    "log",
+                    "updated_at",
+                ]
+            )
+
+        # --------------------------------------------------------
+        # 13. Erfolgreich abgeschlossen
+        # --------------------------------------------------------
+
+        logger.info(
+            "TLS-Dienst %s für Provision %s erfolgreich deaktiviert.",
+            service.service,
+            provision.id,
+        )
+
+        return service.id
+
+    except Exception as exc:
+
+        # --------------------------------------------------------
+        # 14. Fehler protokollieren
+        # --------------------------------------------------------
+
+        logger.exception(
+            "TLS-Deaktivierung für Service-ID %s fehlgeschlagen.",
+            service_id,
+        )
+
+        if tls:
+
+            if rollback_successful:
+                # Der vorherige NGINX-Zustand wurde wiederhergestellt.
+                tls.status = "active"
+            else:
+                # Der tatsächliche Remote-Zustand ist nicht sicher.
+                tls.status = "error"
+
+            tls.log = (
+                "TLS-Deaktivierung fehlgeschlagen: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            if not rollback_successful:
+                tls.log += (
+                    "\nACHTUNG: Rollback fehlgeschlagen. "
+                    "Die NGINX-Konfiguration auf dem Zielhost "
+                    "muss manuell geprüft werden."
+                )
+
+            tls.save(
+                update_fields=[
+                    "status",
+                    "log",
+                    "updated_at",
+                ]
+            )
+
+        raise

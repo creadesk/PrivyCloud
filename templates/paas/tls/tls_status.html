@@ -1,0 +1,62 @@
+
+{% if tls %}
+    <section class="tls-status">
+
+        <p>
+            Clearnet SSL / TLS Status:
+            {% if tls.status == "active" %}
+                <strong style="color: lightgreen">Aktiv</strong>
+            {% elif tls.status == "pending" %}
+                <strong style="color: yellow">Wird eingerichtet …</strong>
+            {% elif tls.status == "error" %}
+                <strong style="color: red">Fehler</strong>
+            {% else %}
+                <strong style="color: lightgrey">Deaktiviert</strong>
+            {% endif %}
+        </p>
+
+        {% if tls.services.exists %}
+            <h4>Aktive HTTPS-Dienste</h4>
+
+            {% for service in tls.services.all %}
+                {% if service.enabled %}
+                    <div>
+                        <strong>{{ service.get_service_display }}</strong>
+
+                        <p>
+                            <a
+                                href="https://{{ provision.host.ip_address }}:{{ service.tls_port }}"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                            >
+                                https://{{ provision.host.ip_address }}:{{ service.tls_port }}
+                            </a>
+                        </p>
+
+                        <small>
+                            Backend: HTTP :{{ service.backend_port }}
+                            → HTTPS :{{ service.tls_port }}
+                        </small>
+
+                        {% if tls.status == "active" %}
+                            <form method="post" action="{% url 'paas_disable_tls' service.id %}">
+                                {% csrf_token %}
+                                <button type="submit">TLS deaktivieren</button>
+                            </form>
+                        {% endif %}
+                    </div>
+                {% endif %}
+            {% endfor %}
+        {% endif %}
+
+        {% if tls.log %}
+            <h4>Letztes Protokoll</h4>
+            <pre>{{ tls.log }}</pre>
+        {% endif %}
+
+        <p>
+            Letzte Änderung: {{ tls.updated_at|date:"d.m.Y H:i:s" }}
+        </p>
+
+    </section>
+{% endif %}

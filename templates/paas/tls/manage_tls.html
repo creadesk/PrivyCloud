@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% load static %}
+{% load paas_extras %}
+
+{% block title %}{{ PLATFORM_NAME }} - PaaS-SSL/TLS verwalten{% endblock %}
+
+{% block stylesheet %}
+    {{ block.super }}
+    {% static 'paas/tls/style_manage_tls.css' %}
+{% endblock %}
+
+{% block headline %}{{ PLATFORM_NAME }} - SSL/TLS verwalten{% endblock %}
+
+{% block app_buttons %}
+    <form method="POST" action="{% url 'dashboard' %}">
+        {% csrf_token %}
+        <div class="pagination">
+            <button type="submit">Home</button>
+        </div>
+    </form>
+    <form method="GET" action="{% url 'paas_my_apps' %}">
+        <div class="pagination">
+            <button type="submit">Zurück zu meinen Apps</button>
+        </div>
+    </form>
+{% endblock %}
+
+{% block content %}
+
+    {% if messages %}
+        <ul class="messages">
+            {% for message in messages %}
+                <li class="{{ message.tags }}">
+                    {{ message }}
+                </li>
+            {% endfor %}
+        </ul>
+   {% endif %}
+
+    <p>Provision: {{ provision }}</p>
+
+    <p>Hinweis: Diese Funktion steht nur zur Verfügung, wenn auf den Ziel-Hosts "Rootless-NGINX-Service" gemäß PrivyCloud-Dokumentation eingerichtet wurde.</p>
+    <p>Zertifikate und keys müssen mit privater PKI erstellt werden und die ausgestellten TLS-Zertifikate müssen private IPv4-Adressen unterstützen.</p>
+    <p>hilfreiches Tool dafür: https://github.com/creadesk/simple_pki_manager</p>
+
+    {% include "paas/tls/tls_status.html" %}
+
+    <hr>
+
+    <h3>
+        {% if tls.status == "active" %}
+            Zertifikat erneuern oder Dienste ändern
+        {% else %}
+            TLS aktivieren
+        {% endif %}
+    </h3>
+
+    {% if tls.status == "pending" %}
+        <p>
+            Eine TLS-Operation läuft bereits.
+            Bitte warte, bis der Vorgang abgeschlossen ist.
+        </p>
+    {% else %}
+
+        <form
+            method="post"
+            action="{% url 'paas_enable_tls' provision.id %}"
+            enctype="multipart/form-data"
+            class="tls_manage_form"
+        >
+            {% csrf_token %}
+
+            {{ form.non_field_errors }}
+
+            <h4>Dienste auswählen</h4>
+
+            {% if available_services.web %}
+                <label>
+                    {{ form.web }}
+                    Web-Port ({{ available_services.web }})
+                </label>
+                <br>
+            {% endif %}
+
+            {% if available_services.api %}
+                <label>
+                    {{ form.api }}
+                    API-Port ({{ available_services.api }})
+                </label>
+                <br>
+            {% endif %}
+
+            {% if available_services.api2 %}
+                <label>
+                    {{ form.api2 }}
+                    API-Port 2 ({{ available_services.api2 }})
+                </label>
+                <br>
+            {% endif %}
+
+            <hr>
+
+            <h4>Zertifikate</h4>
+
+            <p>Private Key</p>
+            {{ form.private_key }}
+            {{ form.private_key.errors }}
+
+            <p>Server Certificate</p>
+            {{ form.server_certificate }}
+            {{ form.server_certificate.errors }}
+
+            <p>Fullchain Certificate</p>
+            {{ form.fullchain_certificate }}
+            {{ form.fullchain_certificate.errors }}
+
+            <hr>
+
+            <button type="submit">
+                {% if tls.status == "active" %}
+                    Zertifikat erneuern / TLS aktualisieren
+                {% else %}
+                    TLS aktivieren
+                {% endif %}
+            </button>
+
+        </form>
+
+    {% endif %}
+
+
+{% endblock %}

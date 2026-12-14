@@ -172,9 +172,27 @@ class DeleteContainerByIdTaskTests(TestCase):
             c.args[1] for c in run_cmd.call_args_list
         ]
 
-        self.assertEqual(
-            actual_commands,
-            expected_commands,
+        for command in expected_commands:
+            self.assertIn(
+                command,
+                actual_commands,
+            )
+
+        # TLS-Verzeichnisse und Sperre wurden berücksichtigt.
+        self.assertTrue(
+            any(
+                "privycloud-nginx" in command
+                for command in actual_commands
+            )
+        )
+
+        # Die hostweite TLS-Sperre wurde freigegeben.
+        self.assertTrue(
+            any(
+                "rmdir --" in command
+                and ".tls-operation.lock" in command
+                for command in actual_commands
+            )
         )
 
     # ---------------------------------------------------------

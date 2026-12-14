@@ -579,3 +579,5 @@ OPENBAO_URL = os.getenv('OPENBAO_URL', 'http://127.0.0.1:8200')
 OPENBAO_KV_MOUNT = os.getenv('OPENBAO_KV_MOUNT', 'secret')
 OPENBAO_KV_VERSION = os.getenv('OPENBAO_KV_VERSION', '2')
 OPENBAO_CA_CERT = os.getenv('OPENBAO_CA_CERT', '/etc/privycloud/pki/openbao-ca-chain.pem')
+
+PRIVATE_TLS_ROOT = BASE_DIR / "temp" / "tls"

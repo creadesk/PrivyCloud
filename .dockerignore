@@ -38,3 +38,5 @@ Dockerfile
 .dockerignore
 
 /celerybeat-schedule
+
+temp/tls/

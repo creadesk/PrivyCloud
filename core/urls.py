@@ -46,6 +46,10 @@ urlpatterns = [
     path("paas/export-download/", paas.views.download_app_export, name="paas_download_app_export"),
     path('paas/data-import-app-def/',paas.views.data_import_app_def, name="paas_data_import_app_def"),
     path('paas/data-import-success/', paas.views.data_import_success, name='paas_data_import_app_def_success'),
+    path("paas/provision/<int:provision_id>/tls/", paas.views.manage_tls, name="paas_manage_tls",),
+    path("paas/provision/<int:provision_id>/tls/enable/", paas.views.enable_tls, name="paas_enable_tls",),
+    path("paas/tls/service/<int:service_id>/disable/", paas.views.disable_tls, name="paas_disable_tls",),
+
 ]
 
 #this is only for development purpose

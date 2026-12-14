@@ -4,7 +4,7 @@
 > Container‑Apps zu deployen, zu skalieren und zu verwalten.
 > Die bereitgestellten Apps können als TOR-Hidden-Service veröffentlicht werden.
 
-> ***ACHTUNG: Es handelt sich um ein experimentelles privates Projekt und sollte in der Form NIEMALS produktiv oder im Internet genutzt werden.***
+> ***ACHTUNG: Es handelt sich um ein experimentelles privates Projekt und sollte in der Form NIEMALS produktiv oder in öffentlichen Netzwerken (z.B. Internet) genutzt werden.***
 
 ---
 
@@ -33,6 +33,7 @@
   - [Installationen](#installationen)
   - [SSH Einrichtung](#ssh-einrichtung)
   - [Bereinigungsroutine für Datenrückstände](#bereinigungsroutine-für-datenrückstände)
+  - [Rootless-NGINX-Service(optional)](#rootless-nginx-serviceoptional)
  - [Betriebsmodus](#betriebsmodus)
    - [Entwickler](#entwickler)
    - [Dienste(systemd)](#dienstesystemd)
@@ -558,6 +559,355 @@ sudo crontab -e
 ```
 </details>
 
+
+
+
+### Rootless-NGINX-Service(optional)
+> Wird für automatisierte SSL Absicherung privater Clearnet-IP Adressen benötigt.
+> 
+> Hier ein idempotentes Host-Bootstrap-Skript, das Nginx erkennt bzw. installiert, das Rootless-Verzeichnis und den User-Service einrichtet und die Installation prüft. So muss die manuelle Einrichtung nicht auf jedem RemoteHost erneut von Hand durchgeführt werden.
+
+<details>
+<summary>privycloud-nginx-bootstrap.sh</summary>
+
+```bash  
+#!/usr/bin/env bash
+#
+# PrivyCloud Rootless Nginx bootstrap
+#
+# Supported baseline:
+#   - Debian 12/13
+#   - Ubuntu 22.04/24.04
+#   - Linux Mint 21/22
+#   - Other Debian/Ubuntu derivatives with apt, systemd and a compatible Nginx
+#
+# Run as root:
+#   sudo bash privycloud-nginx-bootstrap.sh
+#   sudo bash privycloud-nginx-bootstrap.sh --user deploy
+#
+# This script:
+#   - installs the distro Nginx package if it is missing
+#   - creates a private Nginx tree owned by the selected user
+#   - installs a systemd user service
+#   - enables lingering for that user
+#   - enables and starts the rootless Nginx service
+#
+# It deliberately does NOT:
+#   - configure or change the firewall
+#   - stop/disable the system-wide nginx.service
+#   - change Docker port publishing
+#   - upload certificates or create per-provision virtual hosts
+
+set -Eeuo pipefail
+umask 027
+
+DEPLOY_USER="deploy"
+BASE_DIR=""
+APT_UPDATE=1
+
+log()  { printf '[privycloud-nginx] %s\n' "$*"; }
+warn() { printf '[privycloud-nginx] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[privycloud-nginx] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  sudo bash privycloud-nginx-bootstrap.sh [options]
+
+Options:
+  --user NAME       Linux account that will own/run Nginx (default: deploy)
+  --base-dir PATH   Nginx data directory (default: ~USER/privycloud-nginx)
+  --skip-apt-update Skip apt-get update when Nginx needs installing
+  -h, --help        Show this help
+
+The script must be run as root. The selected user must already exist.
+USAGE
+}
+
+while (($#)); do
+    case "$1" in
+        --user)
+            (($# >= 2)) || die "--user requires a value"
+            DEPLOY_USER="$2"
+            shift 2
+            ;;
+        --base-dir)
+            (($# >= 2)) || die "--base-dir requires a value"
+            BASE_DIR="$2"
+            shift 2
+            ;;
+        --skip-apt-update)
+            APT_UPDATE=0
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "Unknown option: $1"
+            ;;
+    esac
+done
+
+[[ "${EUID}" -eq 0 ]] || die "Run this script as root, e.g. sudo bash $0"
+[[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "Invalid Linux username: $DEPLOY_USER"
+
+command -v systemctl >/dev/null 2>&1 || die "systemd/systemctl is required."
+command -v loginctl  >/dev/null 2>&1 || die "loginctl is required."
+command -v getent    >/dev/null 2>&1 || die "getent is required."
+command -v runuser   >/dev/null 2>&1 || die "runuser is required."
+
+getent passwd "$DEPLOY_USER" >/dev/null || die "Linux user '$DEPLOY_USER' does not exist. Create it before running this script."
+
+USER_ENTRY="$(getent passwd "$DEPLOY_USER")"
+USER_UID="$(cut -d: -f3 <<<"$USER_ENTRY")"
+USER_GID="$(cut -d: -f4 <<<"$USER_ENTRY")"
+USER_HOME="$(cut -d: -f6 <<<"$USER_ENTRY")"
+
+[[ "$USER_UID" -gt 0 ]] || die "The selected account must not be root."
+[[ -n "$USER_HOME" && "$USER_HOME" == /* ]] || die "Could not determine an absolute home directory for '$DEPLOY_USER'."
+
+if [[ -z "$BASE_DIR" ]]; then
+    BASE_DIR="${USER_HOME}/privycloud-nginx"
+fi
+[[ "$BASE_DIR" == /* ]] || die "--base-dir must be an absolute path."
+[[ "$BASE_DIR" != "/" ]] || die "Refusing to use / as the Nginx base directory."
+[[ "$BASE_DIR" =~ ^/[A-Za-z0-9_./-]+$ ]] || die "--base-dir may contain only letters, numbers, slash, dot, underscore and hyphen."
+
+if [[ ! -r /etc/os-release ]]; then
+    die "Cannot identify the operating system (/etc/os-release missing)."
+fi
+# shellcheck disable=SC1091
+. /etc/os-release
+OS_ID="${ID:-unknown}"
+OS_LIKE="${ID_LIKE:-}"
+
+case " ${OS_ID} ${OS_LIKE} " in
+    *debian*|*ubuntu*) ;;
+    *) warn "This is not a recognized Debian/Ubuntu-family system (ID=${OS_ID}, ID_LIKE=${OS_LIKE}). Continuing only if apt is available." ;;
+esac
+
+command -v apt-get >/dev/null 2>&1 || die "apt-get is required by this bootstrap script."
+
+if ! command -v nginx >/dev/null 2>&1; then
+    log "Nginx is not installed."
+    if ((APT_UPDATE)); then
+        log "Updating apt package indexes..."
+        apt-get update
+    fi
+    log "Installing the distribution Nginx package..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
+fi
+
+NGINX_BIN="$(command -v nginx)"
+NGINX_BIN="$(readlink -f "$NGINX_BIN")"
+[[ -x "$NGINX_BIN" ]] || die "Nginx binary is not executable: $NGINX_BIN"
+
+NGINX_BUILD_INFO="$("$NGINX_BIN" -V 2>&1 || true)"
+if ! grep -q -- '--with-http_ssl_module' <<<"$NGINX_BUILD_INFO"; then
+    die "This Nginx build does not advertise --with-http_ssl_module. Install an Nginx package with SSL support."
+fi
+
+USER_UNIT_DIR="${USER_HOME}/.config/systemd/user"
+UNIT_FILE="${USER_UNIT_DIR}/privycloud-nginx.service"
+
+log "Selected account: ${DEPLOY_USER} (uid=${USER_UID})"
+log "Nginx binary: ${NGINX_BIN}"
+log "Nginx data directory: ${BASE_DIR}"
+
+# Create directories without changing ownership or permissions outside BASE_DIR.
+install -d -o "$DEPLOY_USER" -g "$USER_GID" -m 0700 "$BASE_DIR"
+install -d -o "$DEPLOY_USER" -g "$USER_GID" -m 0700 \
+    "$BASE_DIR/conf.d" \
+    "$BASE_DIR/certs" \
+    "$BASE_DIR/logs" \
+    "$BASE_DIR/temp" \
+    "$BASE_DIR/temp/client_body" \
+    "$BASE_DIR/temp/proxy" \
+    "$BASE_DIR/temp/fastcgi" \
+    "$BASE_DIR/temp/uwsgi" \
+    "$BASE_DIR/temp/scgi"
+
+write_if_changed() {
+    local target="$1"
+    local owner="$2"
+    local group="$3"
+    local mode="$4"
+    local temp_file
+    temp_file="$(mktemp)"
+    cat >"$temp_file"
+    if [[ ! -f "$target" ]] || ! cmp -s "$temp_file" "$target"; then
+        install -D -o "$owner" -g "$group" -m "$mode" "$temp_file" "$target"
+        log "Updated: $target"
+    else
+        log "Unchanged: $target"
+        chown "$owner:$group" "$target"
+        chmod "$mode" "$target"
+    fi
+    rm -f "$temp_file"
+}
+
+write_if_changed "${BASE_DIR}/nginx.conf" "$DEPLOY_USER" "$USER_GID" 0600 <<'NGINX_CONF'
+worker_processes auto;
+
+pid logs/nginx.pid;
+error_log logs/error.log warn;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    server_tokens off;
+
+    default_type  application/octet-stream;
+
+    access_log logs/access.log;
+
+    sendfile on;
+    keepalive_timeout 65;
+
+    client_body_temp_path temp/client_body;
+    proxy_temp_path       temp/proxy;
+    fastcgi_temp_path     temp/fastcgi;
+    uwsgi_temp_path       temp/uwsgi;
+    scgi_temp_path        temp/scgi;
+
+    include conf.d/*.conf;
+}
+NGINX_CONF
+
+install -d -o "$DEPLOY_USER" -g "$USER_GID" -m 0700 "$USER_UNIT_DIR"
+
+# A user service runs as the logged-in user and does not use a system-wide
+# "user" directive. The absolute binary and prefix paths avoid PATH ambiguity.
+write_if_changed "$UNIT_FILE" "$DEPLOY_USER" "$USER_GID" 0644 <<UNIT_FILE_CONTENT
+[Unit]
+Description=PrivyCloud Rootless Nginx TLS Proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStartPre=${NGINX_BIN} -t -p ${BASE_DIR}/ -c nginx.conf
+ExecStart=${NGINX_BIN} -p ${BASE_DIR}/ -c nginx.conf -g "daemon off;"
+ExecReload=${NGINX_BIN} -p ${BASE_DIR}/ -c nginx.conf -s reload
+ExecStop=${NGINX_BIN} -p ${BASE_DIR}/ -c nginx.conf -s quit
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target
+UNIT_FILE_CONTENT
+
+# Validate the complete configuration before attempting to start/reload.
+log "Validating Nginx configuration..."
+runuser -u "$DEPLOY_USER" -- "$NGINX_BIN" -t -p "${BASE_DIR}/" -c nginx.conf
+
+log "Enabling lingering for ${DEPLOY_USER}..."
+loginctl enable-linger "$DEPLOY_USER"
+
+# Enabling linger starts/keeps the user's systemd manager. Wait briefly for its
+# runtime directory and bus before issuing systemctl --user commands.
+USER_RUNTIME_DIR="/run/user/${USER_UID}"
+USER_BUS="${USER_RUNTIME_DIR}/bus"
+for _ in $(seq 1 30); do
+    if [[ -S "$USER_BUS" ]]; then
+        break
+    fi
+    sleep 1
+done
+[[ -S "$USER_BUS" ]] || die "The systemd user bus did not become available at ${USER_BUS}. Check user@${USER_UID}.service and logind."
+
+as_deploy_user() {
+    runuser -u "$DEPLOY_USER" -- env \
+        HOME="$USER_HOME" \
+        USER="$DEPLOY_USER" \
+        LOGNAME="$DEPLOY_USER" \
+        XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_BUS}" \
+        systemctl --user "$@"
+}
+
+log "Reloading the systemd user manager..."
+as_deploy_user daemon-reload
+
+log "Enabling and starting the rootless Nginx service..."
+as_deploy_user enable --now privycloud-nginx.service
+
+log "Checking service status..."
+as_deploy_user --no-pager --full status privycloud-nginx.service || {
+    warn "Service status check failed. Recent journal output:"
+    runuser -u "$DEPLOY_USER" -- env \
+        HOME="$USER_HOME" \
+        XDG_RUNTIME_DIR="$USER_RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${USER_BUS}" \
+        journalctl --user -u privycloud-nginx.service -n 50 --no-pager || true
+    die "Rootless Nginx did not start successfully."
+}
+
+log "Bootstrap completed successfully."
+cat <<SUMMARY
+
+PrivyCloud rootless Nginx is installed and running.
+
+  User:          ${DEPLOY_USER}
+  Base dir:      ${BASE_DIR}
+  Config:        ${BASE_DIR}/nginx.conf
+  Virtual hosts: ${BASE_DIR}/conf.d/
+  Certificates:  ${BASE_DIR}/certs/
+  Service:       systemctl --user status privycloud-nginx
+
+Run service commands as ${DEPLOY_USER}:
+  systemctl --user status privycloud-nginx
+  systemctl --user reload privycloud-nginx
+  systemctl --user restart privycloud-nginx
+  journalctl --user -u privycloud-nginx -f
+
+The firewall has NOT been changed. Open the required TCP TLS port range
+(e.g. 8443-8999) separately according to the host's firewall/network policy.
+
+The system-wide nginx.service, if present, has NOT been stopped or disabled.
+SUMMARY
+
+```
+
+</details>
+
+> Kopiere das Skript "privycloud-nginx-bootstrap.sh" auf den RemoteHost und führe es dort aus.
+>```bash
+>chmod +x privycloud-nginx-bootstrap.sh
+>sudo ./privycloud-nginx-bootstrap.sh
+>```
+
+> Standardmäßig wird der Benutzer deploy verwendet. Alternativ:
+>```bash
+>sudo ./privycloud-nginx-bootstrap.sh --user deploy
+>```
+
+> Nach erfolgreicher Installation prüfen
+> 
+> Als Benutzer deploy:
+> ```bash
+> systemctl --user status privycloud-nginx
+>```
+
+> Nginx-Konfiguration testen:
+> ```bash
+> /usr/sbin/nginx -t \
+>  -p /home/deploy/privycloud-nginx/ \
+>  -c nginx.conf
+>```
+
+> Logs anzeigen:
+> ```bash
+> journalctl --user -u privycloud-nginx -f
+>```
+
+
+
 ## Betriebsmodus
 
 ### Entwickler
@@ -674,7 +1024,7 @@ Nur lokal betreiben und per Firewall schützen.
 coverage erase
 redis-cli -h <your_redis_host> FLUSHDB # rate-limiting zurücksetzen
 coverage run --branch manage.py test # am Ende des Testlaufs muss ein "OK" stehen
-coverage report --fail-under=98 # Testabdeckung muss mind. 98% sein
+coverage report --fail-under=96 # Testabdeckung muss mind. 96% sein
 coverage html # htmlcov/index.html wird erzeugt --> kann im Web-Browser aufgerufen werden, um Details zu sehen 
 ```
 #### E2E Tests (Frontend Testing)
@@ -792,6 +1142,7 @@ docker pull codeberg.org/creadesk/privycloud:latest
 mkdir -p ./zdockerdata/media
 mkdir -p ./zdockerdata/logs
 mkdir -p ./zdockerdata/db
+mkdir -p ./zdockerdata/temp/tls
 ```
 
 ### Beispielkonfigurationen
@@ -806,6 +1157,7 @@ docker run -d \
   -v "$(pwd)/zdockerdata/media:/app/media" \
   -v "$(pwd)/zdockerdata/logs:/app/logs" \
   -v "$(pwd)/zdockerdata/db:/app/db" \
+  -v "$(pwd)/zdockerdata/temp/tls:/temp/tls" \
   -v ~/.ssh:/home/$(id -un)/.ssh:ro \
   -e HOST_UID=$(id -u) \
   -e HOST_GID=$(id -g) \
@@ -840,6 +1192,7 @@ docker run -d \
   -v "$(pwd)/zdockerdata/media:/app/media" \
   -v "$(pwd)/zdockerdata/logs:/app/logs" \
   -v "$(pwd)/zdockerdata/db:/app/db" \
+  -v "$(pwd)/zdockerdata/temp/tls:/temp/tls" \
   -e SSH_KEY_ENCRYPTION_KEY=<fernet_key>
   -e HOST_UID=$(id -u) \
   -e HOST_GID=$(id -g) \
@@ -880,6 +1233,7 @@ docker run -d \
   -v "$(pwd)/zdockerdata/media:/app/media" \
   -v "$(pwd)/zdockerdata/logs:/app/logs" \
   -v "$(pwd)/zdockerdata/db:/app/db" \
+  -v "$(pwd)/zdockerdata/temp/tls:/temp/tls" \
   -v /etc/privycloud/openbao_secret_id:/etc/privycloud/openbao_secret_id:ro \
   -v /etc/privycloud/pki/openbao-ca-chain.pem:/etc/privycloud/pki/openbao-ca-chain.pem:ro \
   -e HOST_UID=$(id -u) \

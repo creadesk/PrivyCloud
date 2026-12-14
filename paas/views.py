@@ -10,7 +10,7 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.utils import timezone
 from django.urls import reverse
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_http_methods, require_POST, require_GET
 from django.views.decorators.cache import never_cache
 
 from .models import ProvisionedApp, RemoteHost, AppDefinition, AppEnvVarPerApp, AppImageTag, AppVolumePerApp, \
@@ -401,7 +401,12 @@ def my_apps(request):
   anzeigt. Außerdem wird die Liste der für jede Provision verfügbaren
   Images aufgebaut, damit die Front‑End‑Tabelle diese direkt ausgeben kann.
   """
-  provisions = ProvisionedApp.objects.filter(user=request.user).order_by('-started_at')
+  if request.user.is_authenticated and request.user.is_superuser:
+    # Super User sieht alle provisions
+    provisions = ProvisionedApp.objects.all().order_by('-started_at')
+  else:
+    # Normale User sehen nur die eigenen
+    provisions = ProvisionedApp.objects.filter(user=request.user).order_by('-started_at')
 
   # Status aktualisieren
   for p in provisions:
@@ -917,6 +922,14 @@ def data_corpses(request):
     # Map of host → list of corpse directory names
     corpses_by_host: Dict[RemoteHost, List[str]] = {}
     hosts_all = RemoteHost.objects.all()
+
+    # Verzeichnisse, die bei der Suche nach Datenrückständen
+    # grundsätzlich ignoriert werden.
+    IGNORED_DIRECTORIES = {
+        "privycloud-nginx",
+        "openbao-backup",
+    }
+
     for host in hosts_all:
         try:
             # --- connect to the host ------------------------------------
@@ -931,6 +944,9 @@ def data_corpses(request):
             # --- filter out the directories that are already known -------
             unknown_dirs = []
             for dirname in dirs:
+                # Hart codierte Ausnahmen überspringen
+                if dirname in IGNORED_DIRECTORIES:
+                    continue
                 # A ProvisionedApp entry exists if it points to this host
                 # *and* its container_name equals the directory name
                 if not ProvisionedApp.objects.filter(
@@ -1695,3 +1711,245 @@ def ssh_encryption_key_rotation(request):
         "rotated_count": rotated_count,
         "PLATFORM_NAME": PLATFORM_NAME,
     })
+
+
+
+
+
+'''
+--------------------
+TLS over NGINX VIEW
+--------------------
+'''
+
+from .tls.models import ProvisionTLS
+from .tls.forms import TLSUploadForm
+from .tls.services import get_available_services
+
+from .tasks import enable_tls_task
+
+
+@_superuser_required
+@require_POST
+def enable_tls(request, provision_id):
+
+    if not request.user.is_superuser:
+        raise PermissionDenied
+
+    provision = get_object_or_404(
+        ProvisionedApp.objects.select_related(
+            "host",
+            "app",
+        ),
+        pk=provision_id,
+        status="running",
+    )
+
+    # An dein RemoteHost-Modell anpassen.
+    target_ip = provision.host.ip_address
+
+    available = get_available_services(provision)
+
+    form = TLSUploadForm(
+        request.POST,
+        request.FILES,
+        target_ip=target_ip,
+    )
+
+    if not form.is_valid():
+        return render(
+            request,
+            "paas/tls/manage_tls.html",
+            {
+                "provision": provision,
+                "form": form,
+                "available_services": available,
+            },
+        )
+
+    requested_services = [
+        service
+        for service in ("web", "api", "api2")
+        if form.cleaned_data.get(service)
+    ]
+
+    # Zusätzliche serverseitige Prüfung
+    if not set(requested_services).issubset(available):
+        raise PermissionDenied(
+            "Nicht vorhandener Backend-Dienst ausgewählt."
+        )
+
+    tls, created = ProvisionTLS.objects.get_or_create(
+        provision=provision
+    )
+
+    # Keine parallele Aktivierung oder Erneuerung
+    if tls.status == "pending":
+        form.add_error(
+            None,
+            "Eine TLS-Operation läuft bereits."
+        )
+
+        return render(
+            request,
+            "paas/tls/manage_tls.html",
+            {
+                "provision": provision,
+                "form": form,
+                "available_services": available,
+            },
+        )
+
+    # Neue Zertifikate übernehmen
+    tls.private_key = form.cleaned_data["private_key"]
+    tls.server_certificate = form.cleaned_data[
+        "server_certificate"
+    ]
+    tls.fullchain_certificate = form.cleaned_data[
+        "fullchain_certificate"
+    ]
+
+    tls.requested_services = requested_services
+    tls.status = "pending"
+    tls.log = "TLS-Aktivierung wurde angefordert."
+
+    tls.save()
+
+    # Nur die ID übergeben, niemals die Schlüsseldatei.
+    try:
+        enable_tls_task.delay(tls.id)
+
+    except Exception:
+        tls.status = "error"
+        tls.log = "Celery-Task konnte nicht gestartet werden."
+        tls.save(update_fields=["status", "log"])
+
+        raise
+
+    return redirect(
+        "paas_manage_tls",
+        provision_id=provision.id,
+    )
+
+
+@_superuser_required
+@require_GET
+def manage_tls(request, provision_id):
+
+    if not request.user.is_superuser:
+        raise PermissionDenied
+
+    provision = get_object_or_404(
+        ProvisionedApp.objects.select_related("host", "app"),
+        pk=provision_id,
+        status="running",
+    )
+
+    available = get_available_services(provision)
+
+    try:
+        tls = provision.tls
+    except ProvisionTLS.DoesNotExist:
+        tls = None
+
+    form = TLSUploadForm(
+        target_ip=provision.host.ip_address,
+    )
+
+    return render(
+        request,
+        "paas/tls/manage_tls.html",
+        {
+            "provision": provision,
+            "tls": tls,
+            "form": form,
+            "available_services": available,
+            "PLATFORM_NAME": PLATFORM_NAME,
+        },
+    )
+
+
+
+from .tls.models import ProvisionTLSService
+from .tasks import disable_tls_service_task
+
+@_superuser_required
+@require_POST
+def disable_tls(request, service_id):
+
+    service = get_object_or_404(
+        ProvisionTLSService.objects.select_related(
+            "tls__provision",
+        ),
+        pk=service_id,
+    )
+
+    tls = service.tls
+    provision = tls.provision
+
+    if not service.enabled:
+        messages.info(
+            request,
+            "Dieser TLS-Dienst ist bereits deaktiviert.",
+        )
+        return redirect(
+            "paas_manage_tls",
+            provision_id=provision.id,
+        )
+
+    if tls.status != "active":
+        messages.error(
+            request,
+            "Eine TLS-Operation läuft bereits oder TLS ist "
+            "nicht aktiv.",
+        )
+        return redirect(
+            "paas_manage_tls",
+            provision_id=provision.id,
+        )
+
+    # Parallele TLS-Operationen verhindern
+    tls.status = "pending"
+    tls.log = (
+        f"Deaktivierung von "
+        f"{service.get_service_display()} wurde gestartet."
+    )
+
+    tls.save(update_fields=[
+        "status",
+        "log",
+        "updated_at",
+    ])
+
+    try:
+        disable_tls_service_task.delay(service.id)
+
+        messages.success(
+            request,
+            f"Deaktivierung von "
+            f"{service.get_service_display()} wurde gestartet.",
+        )
+
+    except Exception as exc:
+
+        tls.status = "active"
+        tls.log = (
+            f"Deaktivierungsauftrag konnte nicht gestartet werden: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+        tls.save(update_fields=[
+            "status",
+            "log",
+            "updated_at",
+        ])
+
+        messages.error(
+            request,
+            "Der Deaktivierungsauftrag konnte nicht gestartet werden.",
+        )
+
+    return redirect(
+        "paas_manage_tls",
+        provision_id=provision.id,
+    )

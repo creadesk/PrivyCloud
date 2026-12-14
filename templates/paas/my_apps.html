@@ -62,14 +62,24 @@
                 <tbody>
                 {% for p in provisions %}
                     <tr>
-                        <td>{{ p.app.display_name }}</td>
+                        <td>
+                            <p>{{ p.app.display_name }}</p>
+                            <p>User: {{ p.user.username }}</p>
+                        </td>
                         <td>
                         {% if p.app.app_port_intern_web != 1 %}
                              {% if p.onion_address and p.app.hiddenservice_port_web != 1 %}
-                                <a href="http://{{ p.onion_address }}:{{ p.app.hiddenservice_port_web }}" target="_blank">Onion</a>
+                                <p><a href="http://{{ p.onion_address }}:{{ p.app.hiddenservice_port_web }}" target="_blank">Onion</a></p>
                              {% endif %}
                              {% if p.host and p.port and request.user.is_authenticated and request.user.is_superuser %}
-                                <a href="http://{{ p.host }}:{{ p.port }}" target="_blank">Clearnet</a>
+                                <p><a href="http://{{ p.host }}:{{ p.port }}" target="_blank" rel="noopener noreferrer" >Clearnet(http)</a></p>
+                                {% if p.tls and p.tls.status == "active" %}
+                                    {% for service in p.tls.services.all %}
+                                        {% if service.service == "web" and service.enabled %}
+                                            <p><a href="https://{{ p.host }}:{{ service.tls_port }}" target="_blank" rel="noopener noreferrer">Clearnet(https)</a></p>
+                                        {% endif %}
+                                    {% endfor %}
+                                {% endif %}
                              {% endif %}
                         {% endif %}
                         </td>
@@ -205,6 +215,13 @@
                                     <button type="submit">App starten</button>
                                 </form>
                             {% endif %}
+
+                            {% if user.is_superuser and p.status == "running" %}
+                                <form method="get" action="{% url 'paas_manage_tls' p.pk %}">
+                                    <button type="submit">SSL/TLS verwalten</button>
+                                </form>
+                            {% endif %}
+
                         </td>
                     </tr>
 
